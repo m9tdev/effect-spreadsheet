@@ -6,7 +6,7 @@
 import { Cause, Effect, Pull, Stream } from "effect"
 import type * as Arr from "effect/Array"
 import * as Result from "effect/Result"
-import { type InvalidOption, LimitExceeded, type SpreadsheetError } from "../../SpreadsheetError.ts"
+import { LimitExceeded, type SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { Row } from "../../Workbook.ts"
 import { sliced } from "../bytes.ts"
@@ -80,31 +80,3 @@ export const rowsFromByteStream = <E, R>(
       return pull
     }))
 
-/**
- * What `Csv.rows` streams when the requested encoding is unknown: the input
- * is read as far as decoding would read it before choosing the decoder (3
- * bytes, to look for a BOM, or the whole input if shorter), then the stream
- * fails with `error`. So the input's own errors and the size limit, met
- * before that point, come first, as they do with a known encoding.
- */
-export const failAtDecoding = <E, R>(
-  input: Stream.Stream<Uint8Array, E, R>,
-  limits: Limits,
-  error: InvalidOption
-): Stream.Stream<Row, E | SpreadsheetError, R> =>
-  Stream.transformPull(sliced(limitInput(input, limits.maxInputBytes)), (upstream) =>
-    Effect.sync(() => {
-      const pullUpstream = Pull.catchDone(upstream, () => Effect.undefined)
-      const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, E | SpreadsheetError> = Effect.gen(function*() {
-        let bytes = 0
-        // progress: each iteration pulls a non-empty slice (`sliced` drops
-        // empty pieces), so `bytes` grows, or meets the input's end and stops
-        while (bytes < 3) {
-          const next = yield* pullUpstream
-          if (next === undefined) break
-          for (const slice of next) bytes += slice.length
-        }
-        return yield* Effect.fail(error)
-      })
-      return pull
-    }))

@@ -101,7 +101,7 @@ export const csvOptions = (options: ReadOptions | undefined): Result.Result<CsvO
 }
 
 /** The checked options, from the delimiter and decoding already checked. */
-export const withDecoding = (
+const withDecoding = (
   options: ReadOptions | undefined,
   delimiter: number | undefined,
   decoding: Decoding

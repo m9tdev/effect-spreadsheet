@@ -360,22 +360,27 @@ describe("csv: encodings", () => {
     }
   })
 
-  it("rows: an unknown encoding fails once 3 bytes have come (or at the end); the input's errors and the size limit before that come first", async () => {
+  it("rows: an unknown encoding fails before any input is read, ahead of the input's errors and the size limit", async () => {
     const encoding = "klingon"
+    let pulled = 0
     const failing = (pieces: ReadonlyArray<string>) =>
-      Stream.concat(Stream.fromIterable(pieces.map(enc)), Stream.fail({ _tag: "Upstream" as const }))
+      Stream.concat(
+        Stream.fromIterable(pieces.map(enc)).pipe(Stream.tap(() => Effect.sync(() => pulled++))),
+        Stream.fail({ _tag: "Upstream" as const })
+      )
     const tagOf = async (input: Stream.Stream<Uint8Array, { readonly _tag: "Upstream" }>, options: Csv.ReadOptions) =>
       (await Effect.runPromise(Effect.flip(Stream.runCollect(Csv.rows(input, options)))))._tag
-    // fewer than 3 bytes before the input fails: its error
-    assert.strictEqual(await tagOf(failing([]), { encoding }), "Upstream")
-    assert.strictEqual(await tagOf(failing(["a", "b"]), { encoding }), "Upstream")
-    // 3 bytes in: the encoding is the error, the input is not read further
-    assert.strictEqual(await tagOf(failing(["a", "bc"]), { encoding }), "InvalidOption")
-    // a short input that ends
+    // the encoding is the error, whatever the input does, and none of it is read
+    assert.strictEqual(await tagOf(failing([]), { encoding }), "InvalidOption")
+    assert.strictEqual(await tagOf(failing(["a", "b"]), { encoding }), "InvalidOption")
+    assert.strictEqual(await tagOf(failing(["a", "bc", "d"]), { encoding }), "InvalidOption")
+    assert.strictEqual(pulled, 0)
     assert.strictEqual(await tagOf(Stream.empty, { encoding }), "InvalidOption")
     assert.strictEqual(await tagOf(Stream.make(enc("a")), { encoding }), "InvalidOption")
-    // the size limit is met first
-    assert.strictEqual(await tagOf(Stream.make(enc("abc")), { encoding, limits: { maxInputBytes: 2 } }), "LimitExceeded")
+    // before the size limit too
+    assert.strictEqual(await tagOf(Stream.make(enc("abc")), { encoding, limits: { maxInputBytes: 2 } }), "InvalidOption")
+    const bytes = failureOf(await csvExit("abc", { encoding, limits: { maxInputBytes: 2 } }))
+    assert.strictEqual(bytes?._tag === "InvalidOption" && bytes.reason, 'text encoding "klingon" is not supported')
     // the delimiter is checked first, before any input
     const both = await Effect.runPromise(Effect.flip(Stream.runCollect(Csv.rows(failing([]), { encoding, delimiter: ";;" }))))
     assert.strictEqual(both._tag === "InvalidOption" && both.option, "delimiter")
