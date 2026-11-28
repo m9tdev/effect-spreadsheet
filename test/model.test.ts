@@ -97,6 +97,11 @@ describe("SpreadsheetLimits", () => {
           Effect.provide(Layer.succeed(SpreadsheetLimits.SpreadsheetLimits, { ...SpreadsheetLimits.defaults, maxSheets: bad }))
         ))
         assert.throws(() => SpreadsheetLimits.merge(SpreadsheetLimits.defaults, { maxStringLength: bad }), TypeError)
+        // every key is checked, the XLS one on records out of place included
+        for (const key of Object.keys(SpreadsheetLimits.defaults)) {
+          assert.throws(() => SpreadsheetLimits.merge(SpreadsheetLimits.defaults, { [key]: bad }), new RegExp(`${key} must be`))
+        }
+        assert.throws(() => SpreadsheetLimits.merge(SpreadsheetLimits.defaults, { maxDisplacedRecords: bad }), /maxDisplacedRecords must be/)
       }
       // Infinity and 0 are valid
       const limits = yield* SpreadsheetLimits.resolve({ maxRows: Infinity, maxColumns: 0 })

@@ -77,6 +77,14 @@ export interface Limits {
    * largest size a header can declare).
    */
   readonly maxRecordBytes: number
+  /**
+   * XLS cell records out of their row's place in one sheet: records of a
+   * row that come after another row's cells started (a row split far
+   * apart, or rows out of order). Each one costs an offset kept until the
+   * sheet's rows are emitted. Real files split rows across a few rows only
+   * (MS-XLS puts a row's cells in its row block).
+   */
+  readonly maxDisplacedRecords: number
 }
 
 /**
@@ -111,6 +119,7 @@ export type LimitOverrides = { readonly [K in keyof Limits]?: number | undefined
  * | maxSectorChain | 1 048 576 | 512 MiB of 512-byte sectors |
  * | maxStorageDepth | 32 | VBA projects nest storages 2-3 deep; paths cost depth² |
  * | maxRecordBytes | 4 MiB | ~80x the largest XLSB record in about 500 real-world files (50 KB, a long formula string); a full-length Excel string with all its runs is about 200 KB |
+ * | maxDisplacedRecords | 1 048 576 | an offset (8 bytes) each; real XLS files place a row's cells together |
  *
  * @since 0.1.0
  * @category defaults
@@ -133,7 +142,8 @@ export const defaults: Limits = {
   maxXmlAttributes: 512,
   maxSectorChain: 1_048_576,
   maxStorageDepth: 32,
-  maxRecordBytes: 4 * 1024 * 1024
+  maxRecordBytes: 4 * 1024 * 1024,
+  maxDisplacedRecords: 1_048_576
 }
 
 /**

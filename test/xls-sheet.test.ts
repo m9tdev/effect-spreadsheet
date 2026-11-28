@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from "vitest"
 import * as Cell from "../src/Cell.ts"
 import { type Meter, noMeter } from "../src/internal/meter.ts"
 import { readGlobals } from "../src/internal/xls/globals.ts"
-import { BATCH_RECORDS, DISPLACED_RECORDS, sheetRows } from "../src/internal/xls/sheet.ts"
+import { BATCH_RECORDS, sheetRows } from "../src/internal/xls/sheet.ts"
 import type { LimitOverrides } from "../src/SpreadsheetLimits.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Workbook from "../src/Workbook.ts"
@@ -43,18 +43,14 @@ const readOk = async (book: X.TestBook, limits?: LimitOverrides) => {
   return exit.value
 }
 const errorOf = async (book: X.TestBook, limits?: LimitOverrides) => failureOf(await readExit(X.xls(book), limits))
-/** The rows of a book's first sheet, read with `displacedRecords` as the cap on records out of place. */
-const rowsDisplacing = (book: X.TestBook, displacedRecords: number) =>
+/** The rows of a book's first sheet, read with `maxDisplacedRecords` as the cap on records out of place. */
+const rowsDisplacing = (book: X.TestBook, maxDisplacedRecords: number) =>
   Effect.runPromise(Effect.exit(Effect.gen(function*() {
-    const stream = X.workbookStream(book)
-    const limits = SpreadsheetLimits.defaults
-    const globals = yield* readGlobals(stream, limits)
-    const { offset, start } = globals.sheets[0]!
-    if (start._tag === "Broken") return yield* Effect.fail(start.error)
-    return Array.from(yield* Stream.runCollect(sheetRows({ stream, offset, end: start.end, part: "sheet", globals, limits, displacedRecords })))
+    const wb = yield* Xls.read(X.xls(book), { limits: { maxDisplacedRecords } })
+    return Array.from(yield* Stream.runCollect(Workbook.rows(wb, 0)))
   })))
-const rowsDisplaced = async (book: X.TestBook, displacedRecords: number) => {
-  const exit = await rowsDisplacing(book, displacedRecords)
+const rowsDisplaced = async (book: X.TestBook, maxDisplacedRecords: number) => {
+  const exit = await rowsDisplacing(book, maxDisplacedRecords)
   if (Exit.isFailure(exit)) throw new Error(`read failed: ${JSON.stringify(failureOf(exit))}`)
   return exit.value
 }
@@ -403,11 +399,7 @@ describe("xls sheet: rows whose cells come in several places", () => {
     // row 0's last BLANK comes after row 1: the one record out of place
     const records = [X.blank(0, 0, 0), X.blank(1, 0, 0), X.blank(1, 1, 0), X.formula(1, 2, 0, { kind: 0 }), companion(SHRFMLA), X.string("s"), X.bof(0x0020), X.number(0, 5, 0, 1), X.eof(), X.blank(0, 1, 0)]
     const book = one(records)
-    expect(failureOf(await rowsDisplacing(book, 0))).toMatchObject({
-      _tag: "MalformedFile",
-      offset: recordOffset(book, 9),
-      reason: "rows split too far apart: over 0 cell records out of their row's place"
-    })
+    expect(failureOf(await rowsDisplacing(book, 0))).toMatchObject({ _tag: "LimitExceeded", limit: "maxDisplacedRecords", max: 0, actual: 1 })
     expect(values(await rowsDisplaced(book, 1))).toEqual([
       [0, false, [[0, "Empty", undefined], [1, "Empty", undefined]]],
       [1, false, [[0, "Empty", undefined], [1, "Empty", undefined], [2, "Text", "s"]]]
@@ -422,7 +414,7 @@ describe("xls sheet: rows whose cells come in several places", () => {
     ])
   })
 
-  it("a row split far apart reads, its cells merged in stream order; past the cap on records out of place the sheet is MalformedFile", async () => {
+  it("a row split far apart reads, its cells merged in stream order; past the cap on records out of place the sheet fails with LimitExceeded", async () => {
     // a BLANK in row 0, rows 1-20 of 100 cells each, then row 0's NUMBER in the same column and a BLANK:
     // two records out of place, the NUMBER the last cell of column 0
     const records = [X.blank(0, 0, 0), ...Array.from({ length: 20 }, (_, r) => X.mulrk(r + 1, 0, Array.from({ length: 100 }, (_, c) => [0, X.rkInt(c)] as const))), X.number(0, 0, 0, 7), X.blank(0, 1, 0)]
@@ -435,15 +427,10 @@ describe("xls sheet: rows whose cells come in several places", () => {
       [0, false, [[0, "Empty", undefined], [1, "Number", 2]]],
       [1, false, [[0, "Number", 0], [1, "Number", 0]]]
     ])
-    // a cap of 1: the second record out of place fails, where it is
-    const book = one(records)
-    expect(failureOf(await rowsDisplacing(book, 1))).toMatchObject({
-      _tag: "MalformedFile",
-      offset: recordOffset(book, 22),
-      reason: "rows split too far apart: over 1 cell records out of their row's place"
-    })
+    // a cap of 1: the second record out of place fails
+    expect(failureOf(await rowsDisplacing(one(records), 1))).toMatchObject({ _tag: "LimitExceeded", limit: "maxDisplacedRecords", max: 1, actual: 2 })
     // the default cap
-    expect(DISPLACED_RECORDS).toBe(1_048_576)
+    expect(SpreadsheetLimits.defaults.maxDisplacedRecords).toBe(1_048_576)
   })
 
   it("a row split around more cells than the old cap on held cells (1 Mi) reads: what is out of place costs an offset, not its cells", async () => {
@@ -454,21 +441,21 @@ describe("xls sheet: rows whose cells come in several places", () => {
     expect(sheets[0]!.map((r) => r.cells.length)).toEqual([2, ...new Array(260).fill(4096)])
   }, 60_000)
 
-  it("past the default cap on records out of place (1 Mi) the sheet is MalformedFile", async () => {
+  it("past the default cap on records out of place (1 Mi) the sheet fails with LimitExceeded", async () => {
     // rows 0 and 1 alternating: after the first two, every BLANK is back in a row another row's cells ended
     const size = X.blank(0, 0, 0).length
-    const count = DISPLACED_RECORDS + 3
+    const cap = SpreadsheetLimits.defaults.maxDisplacedRecords
+    const count = cap + 3
     const blob = new Uint8Array(count * size)
     // progress: k up to count
     for (let k = 0; k < count; k++) blob.set(X.blank(k % 2, 0, 0), k * size)
     const book = one([blob])
-    const failure = failureOf(await rowsDisplacing(book, DISPLACED_RECORDS))
-    expect(failure).toMatchObject({ _tag: "MalformedFile", reason: `rows split too far apart: over ${DISPLACED_RECORDS} cell records out of their row's place` })
-    // the record after the cap's last: 2 in place, then DISPLACED_RECORDS out of place
-    expect((failure as { offset: number }).offset).toBe(recordOffset(book, 0) + (DISPLACED_RECORDS + 2) * size)
+    // read with the default limits: 2 records in place, then one past the cap out of place
+    const failure = failureOf(await readExit(X.xls(book)))
+    expect(failure).toMatchObject({ _tag: "LimitExceeded", limit: "maxDisplacedRecords", max: cap, actual: cap + 1 })
     // one record fewer reads
     const fewer = one([blob.subarray(0, (count - 1) * size)])
-    expect((await rowsDisplaced(fewer, DISPLACED_RECORDS)).map((r) => [r.index, r.cells.length])).toEqual([[0, 1], [1, 1]])
+    expect((await rowsDisplaced(fewer, cap)).map((r) => [r.index, r.cells.length])).toEqual([[0, 1], [1, 1]])
   }, 60_000)
 
   it("a duplicate column in a row keeps the last cell", async () => {

@@ -76,16 +76,6 @@ const RECORD_COST = BATCH_CELLS / BATCH_RECORDS
  */
 const ROW_SLACK = BATCH_CELLS / 4
 
-/**
- * Records of a sheet out of place: cell records of a row that come after
- * another row's cells started (a row split far apart, or rows out of
- * order). Each costs one offset in the index. Real files split rows across
- * a few rows only; past this many, the sheet is MalformedFile (MS-XLS puts
- * a row's cells in its row block). Tests may lower it
- * (`SheetContext.displacedRecords`).
- */
-export const DISPLACED_RECORDS = 1_048_576
-
 const ROW = 0x0208
 const LABELSST = 0x00FD
 const LABEL = 0x0204
@@ -148,8 +138,6 @@ export interface SheetContext {
   readonly part: string
   readonly globals: Globals
   readonly limits: Limits
-  /** The cap on records out of place, `DISPLACED_RECORDS` by default (tests lower it). */
-  readonly displacedRecords?: number
 }
 
 const malformed = (part: string, reason: string, offset?: number) =>
@@ -374,8 +362,7 @@ interface Indexed {
  */
 function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Turn, tally: Tally): Generator<void, Indexed, void> {
   const { globals, part, limits } = context
-  const { maxColumns, maxCellsPerSheet } = limits
-  const displacedCap = context.displacedRecords ?? DISPLACED_RECORDS
+  const { maxColumns, maxCellsPerSheet, maxDisplacedRecords } = limits
   const index = new SheetIndex()
   const fields = new FixedReader()
   let failure: SpreadsheetError | undefined
@@ -429,7 +416,7 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
    * Notes the cell record `record` of slot `slot`: in the slot's range if
    * the slot's records come together so far, else out of place (a record
    * of a row whose range another row's records ended). Fails past the cap
-   * on records out of place.
+   * on records out of place (`maxDisplacedRecords`).
    */
   const place = (slot: number, record: BiffRecord): void => {
     const end = record.offset + 4 + record.data.length
@@ -446,8 +433,8 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
       index.end[slot] = end
       return
     }
-    if (index.displaced.values.length >= displacedCap) {
-      fail(malformed(part, `rows split too far apart: over ${displacedCap} cell records out of their row's place`, record.offset), record.offset)
+    if (index.displaced.values.length >= maxDisplacedRecords) {
+      fail(new LimitExceeded({ limit: "maxDisplacedRecords", max: maxDisplacedRecords, actual: maxDisplacedRecords + 1 }), record.offset)
       return
     }
     index.displaced.push(slot, record.offset)
