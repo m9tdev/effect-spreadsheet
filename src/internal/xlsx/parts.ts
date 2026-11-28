@@ -9,6 +9,7 @@
 import { Effect } from "effect"
 import { LimitExceeded, type SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
+import { WorkMeter } from "../meter.ts"
 import { addFormat, cellStyles, type CellStyles, type NumberFormat } from "../numFmt.ts"
 import { parsePart } from "../opc.ts"
 import { malformedIn, type SheetEntry, sheetVisibility } from "../package.ts"
@@ -186,34 +187,35 @@ export const readStyles = (
   archive: Archive,
   entry: LocatedEntry,
   limits: Limits
-): Effect.Effect<CellStyles, SpreadsheetError> => {
-  // each custom code is classified once, here in the parse (which yields
-  // between pieces), not once per cell style after it: one code is at most
-  // maxStringLength characters
-  const custom = new Map<number, NumberFormat>()
-  const xfIds: Array<number> = []
-  const handler = rulesHandler({
-    malformed: (reason) => malformed(reason, entry.name),
-    on: {
-      // custom codes only from <numFmts>: <dxfs><dxf><numFmt> (conditional
-      // formats) may reuse an id with another code
-      "//numFmts//numFmt": {
-        open: (attributes) => {
-          // one without a valid id or a code is skipped
-          const id = Attr.uint(attributes, "numFmtId", NINE_DIGITS)
-          const code = Attr.string(attributes, "formatCode")
-          // a later <numFmt> with the same id wins
-          if (typeof id === "number" && code !== undefined) addFormat(custom, id, code)
-        }
-      },
-      "//cellXfs//xf": {
-        open: (attributes) => {
-          // a missing or bad id is General (0)
-          const id = Attr.uint(attributes, "numFmtId", NINE_DIGITS)
-          xfIds.push(typeof id === "number" ? id : 0)
+): Effect.Effect<CellStyles, SpreadsheetError> =>
+  Effect.flatMap(WorkMeter, (meter) => {
+    // each custom code is classified once, here in the parse (which yields
+    // between pieces), not once per cell style after it: one code is at most
+    // maxStringLength characters
+    const custom = new Map<number, NumberFormat>()
+    const xfIds: Array<number> = []
+    const handler = rulesHandler({
+      malformed: (reason) => malformed(reason, entry.name),
+      on: {
+        // custom codes only from <numFmts>: <dxfs><dxf><numFmt> (conditional
+        // formats) may reuse an id with another code
+        "//numFmts//numFmt": {
+          open: (attributes) => {
+            // one without a valid id or a code is skipped
+            const id = Attr.uint(attributes, "numFmtId", NINE_DIGITS)
+            const code = Attr.string(attributes, "formatCode")
+            // a later <numFmt> with the same id wins
+            if (typeof id === "number" && code !== undefined) addFormat(custom, id, code, meter)
+          }
+        },
+        "//cellXfs//xf": {
+          open: (attributes) => {
+            // a missing or bad id is General (0)
+            const id = Attr.uint(attributes, "numFmtId", NINE_DIGITS)
+            xfIds.push(typeof id === "number" ? id : 0)
+          }
         }
       }
-    }
+    })
+    return Effect.map(parsePart(archive, entry, handler, limits), () => cellStyles(xfIds, xfIds.length, custom))
   })
-  return Effect.map(parsePart(archive, entry, handler, limits), () => cellStyles(xfIds, xfIds.length, custom))
-}

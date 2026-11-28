@@ -40,3 +40,33 @@ export const countYields = async <A>(
     running = false
   }
 }
+
+/**
+ * The longest wall-clock stretch without an event-loop turn while `run` is
+ * in flight, in ms: a setImmediate ticker that re-arms itself notes the
+ * time between its runs. For coarse guards only, with bounds far above
+ * what a healthy reader takes, as machine load stretches every gap.
+ */
+export const longestGap = async <A>(run: () => Promise<A>): Promise<{ value: A; gapMs: number }> => {
+  let running = true
+  let last = performance.now()
+  let gapMs = 0
+  const sample = () => {
+    const now = performance.now()
+    gapMs = Math.max(gapMs, now - last)
+    last = now
+  }
+  const tick = () => {
+    if (!running) return
+    sample()
+    setImmediate(tick)
+  }
+  setImmediate(tick)
+  try {
+    const value = await run()
+    sample()
+    return { value, gapMs }
+  } finally {
+    running = false
+  }
+}

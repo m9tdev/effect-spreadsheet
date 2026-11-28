@@ -18,6 +18,7 @@
  */
 import { Effect } from "effect"
 import * as Scheduler from "effect/Scheduler"
+import { WorkMeter } from "./meter.ts"
 
 /** Runs a function on a later macrotask. */
 export type PostTask = (task: () => void) => void
@@ -88,5 +89,14 @@ export const yieldFor = (runtime: { readonly setImmediate?: unknown; readonly Me
     ? Effect.yieldNow
     : yieldThrough(messageChannelTask())
 
-/** The yield every reader uses (instead of `Effect.yieldNow`). */
-export const yieldNow: Effect.Effect<void> = yieldFor(globalThis)
+/** This runtime's yield. */
+const runtimeYield: Effect.Effect<void> = yieldFor(globalThis)
+
+/**
+ * The yield every reader uses (instead of `Effect.yieldNow`): it tells the
+ * work meter in effect that a turn ended, then yields.
+ */
+export const yieldNow: Effect.Effect<void> = Effect.flatMap(WorkMeter, (meter) => {
+  meter.turn()
+  return runtimeYield
+})

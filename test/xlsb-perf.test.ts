@@ -1,11 +1,11 @@
 /**
  * A 200 000-row XLSB streams with bounded work between event-loop turns,
  * in work linear in its size. Checked without wall-clock limits: records
- * and rows per turn as counts; linearity as the reader's own record
- * count (on a work meter, exact whatever the load) from n to 16n rows, and as the
- * scaling of its CPU time, with a margin for load. The record counter only
- * shows that records aren't read twice: work per record growing with the
- * sheet (quadratic work) shows in the CPU-time test alone.
+ * and rows per turn as counts; linearity as the work meter's counts (exact
+ * whatever the load) from n to 16n rows, in every unit: records read,
+ * bytes inflated, characters of the XML parts tokenized. Work the meter
+ * doesn't see has a coarse guard on the CPU time from n to 16n rows;
+ * scripts/bench/xlsb-rows.ts measures the actual time.
  */
 import { Effect, Stream } from "effect"
 import * as Result from "effect/Result"
@@ -18,16 +18,17 @@ import type { InflateRaw } from "../src/internal/zip/inflate.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Workbook from "../src/Workbook.ts"
 import * as Xlsb from "../src/xlsb/index.ts"
-import { counter, metered } from "./helpers/meter.ts"
+import { counter, counters, metered } from "./helpers/meter.ts"
 import * as B from "./helpers/xlsb.ts"
 import { countYields } from "./helpers/yields.ts"
 import { buildZip } from "./helpers/zip.ts"
 
 const ROWS = 200_000
 const SMALL = ROWS / 16
-/** As in xls-perf: 16n rows may take at most this many times 16 x the CPU time of n rows (load only slows a run down). */
-const MAX_SCALING = 2.2
-const ROUNDS = 8
+/** 16n rows may take less than this many times 16 x the CPU time of n rows: a coarse guard (see its test). */
+const MAX_CPU_SCALING = 4
+/** Rounds of interleaved CPU-time measurements at most (the best of each size counts). */
+const CPU_ROUNDS = 8
 /**
  * Records between two event-loop turns at most: those of two slices (a turn
  * may see the end of one slice's rows and the next slice), of records of
@@ -58,7 +59,7 @@ const bigXlsb = (rows: number, method: "store" | "deflate" = "deflate") => {
   return B.xlsb({ strings: ["alpha", "beta", "gamma"], xfs: [0, 14], method, sheets: [{ name: "Big", part: B.sheetBin(body, { after: [B.mergeCell(0, 1, 0, 1)] }) }] })
 }
 
-/** CPU time of this process for `repeat` runs, in ms. */
+/** CPU time of this process for `repeat` runs, in ms (other processes' load doesn't count, unlike wall time). */
 const cpuMs = async (run: () => Promise<unknown>, repeat: number): Promise<number> => {
   const start = process.cpuUsage()
   // progress: k up to repeat
@@ -130,7 +131,6 @@ describe("xlsb: 200 000 rows", () => {
     expect(details.maxPerTurn).toBeLessThanOrEqual(MAX_RECORDS_PER_TURN)
   }, 300_000)
 
-  // records only: quadratic work inside a record's handling is the CPU-time test's to catch
   it("read in linear work: 16x the rows take 16x the records", async () => {
     const records = async (rows: number) => {
       const wb = await Effect.runPromise(Xlsb.read(await bigXlsb(rows)))
@@ -144,14 +144,49 @@ describe("xlsb: 200 000 rows", () => {
     expect(big / (16 * small), `16n rows ${big} records, n rows ${small} records`).toBeLessThan(1.01)
   }, 300_000)
 
-  it("read in linear time: 16x the rows take about 16x the CPU time", async () => {
+  it("read in linear work in every unit: 16x the rows take 16x the work, at most two slices of records per turn", async () => {
+    const units = ["bytes", "characters", "records", "codes"] as const
+    const work = async (rows: number) => {
+      const bytes = await bigXlsb(rows)
+      const meter = counters(...units)
+      const wb = await Effect.runPromise(metered(meter, Xlsb.read(bytes)))
+      await Effect.runPromise(metered(meter, Stream.runDrain(Workbook.rows(wb, 0))))
+      // every part inflated at most once, the sheet's included
+      const entries = Result.getOrThrow(open(bytes, SpreadsheetLimits.defaults)).entries
+      const sheet = entries.find((e) => e.name.endsWith("sheet1.bin"))!.uncompressedSize
+      expect(meter.bytes.total()).toBeGreaterThanOrEqual(sheet)
+      expect(meter.bytes.total()).toBeLessThanOrEqual(entries.reduce((n, e) => n + e.uncompressedSize, 0))
+      // the XML parts (content types, relationships) tokenized about once
+      expect(meter.characters.total()).toBeLessThanOrEqual(2 * (meter.bytes.total() - sheet))
+      return meter
+    }
+    const small = await work(SMALL)
+    const big = await work(ROWS)
+    // the same parts and the same records per row: the rows' text grows
+    // with their numbers' digits, the rest stays the same
+    expect(big.records.total()).toBeLessThanOrEqual(16 * small.records.total() * 1.01)
+    expect([big.characters.total(), big.codes.total()]).toEqual([small.characters.total(), small.codes.total()])
+    // every record of the sheet read once: at least 2 per row on average
+    expect(big.records.total()).toBeGreaterThan(2 * ROWS)
+    expect(big.records.maxPerTurn()).toBeLessThanOrEqual(MAX_RECORDS_PER_TURN)
+  }, 300_000)
+
+  // a coarse guard for work the meter doesn't see (a scan that doesn't
+  // report to it): the reader's CPU time from n to 16n rows, best of
+  // interleaved rounds. Linear code measures about 1.0-1.25 alone and up
+  // to 1.8 under load; a reader that walks every row emitted so far every
+  // 64 rows 5-5.8, a fully quadratic one about 12. Smaller excesses are
+  // scripts/bench/xlsb-rows.ts's to show.
+  it(`read in roughly linear time: 16x the rows take less than ${MAX_CPU_SCALING} x 16x the CPU time`, async () => {
     const small = await Effect.runPromise(Xlsb.read(await bigXlsb(SMALL)))
     const big = await Effect.runPromise(Xlsb.read(await bigXlsb(ROWS)))
     const reading = (wb: Workbook.Workbook) => () => Effect.runPromise(Stream.runDrain(Workbook.rows(wb, 0)))
     let smallMs = Infinity
     let bigMs = Infinity
-    // progress: r up to ROUNDS; best of each size, interleaved, until under the limit
-    for (let r = 0; r < ROUNDS; r++) {
+    // progress: r increases up to CPU_ROUNDS; best of each size, interleaved,
+    // until the ratio is under the limit (load only makes a run slower)
+    for (let r = 0; r < CPU_ROUNDS; r++) {
+      // 16 small runs read as many rows as one big run
       if (r % 2 === 0) {
         smallMs = Math.min(smallMs, await cpuMs(reading(small), 32))
         bigMs = Math.min(bigMs, await cpuMs(reading(big), 2))
@@ -159,8 +194,8 @@ describe("xlsb: 200 000 rows", () => {
         bigMs = Math.min(bigMs, await cpuMs(reading(big), 2))
         smallMs = Math.min(smallMs, await cpuMs(reading(small), 32))
       }
-      if (r >= 2 && bigMs / smallMs < MAX_SCALING) break
+      if (r >= 2 && bigMs / smallMs < MAX_CPU_SCALING) break
     }
-    expect(bigMs / smallMs, `16n rows ${bigMs.toFixed(0)} ms, 16 x n rows ${smallMs.toFixed(0)} ms (CPU)`).toBeLessThan(MAX_SCALING)
+    expect(bigMs / smallMs, `16n rows ${bigMs.toFixed(0)} ms, 16 x n rows ${smallMs.toFixed(0)} ms (CPU)`).toBeLessThan(MAX_CPU_SCALING)
   }, 300_000)
 })

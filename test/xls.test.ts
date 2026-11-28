@@ -10,6 +10,7 @@ import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Workbook from "../src/Workbook.ts"
 import * as Xls from "../src/xls/index.ts"
 import { writeCfb } from "./helpers/cfb.ts"
+import { counter, metered } from "./helpers/meter.ts"
 import { failureOf } from "./helpers/run.ts"
 import * as X from "./helpers/xls.ts"
 
@@ -63,6 +64,15 @@ describe("xls: cells and rows (BIFF8)", () => {
   it("a custom number format given twice with the same id: the last one wins", async () => {
     const { sheets } = await readOk(one([X.row(0), X.number(0, 0, 1, 45000)], [X.format(164, "0.00"), X.format(164, "yyyy-mm-dd"), X.xf(0), X.xf(164)]))
     expect(sheets[0]![0]!.cells[0]).toEqual(Cell.date(0, new Date("2023-03-15T00:00:00.000Z"), { numFmt: "yyyy-mm-dd" }))
+  })
+
+  it("each custom number format is scanned once as its FORMAT is read: its length on the work meter", async () => {
+    const codes = counter("codes")
+    const book = X.xls(one([X.row(0), X.number(0, 0, 1, 45000)], [X.format(164, "0.00"), X.format(165, "yyyy-mm-dd"), X.format(165, "yyyy-mm-dd"), X.xf(0), X.xf(164)]))
+    const wb = await Effect.runPromise(metered(codes, Xls.read(book)))
+    expect(codes.total()).toBe("0.00".length + "yyyy-mm-dd".length)
+    await Effect.runPromise(metered(codes, Stream.runDrain(Workbook.rows(wb, 0))))
+    expect(codes.total()).toBe("0.00".length + "yyyy-mm-dd".length)
   })
 
   it("an XF that comes before the FORMAT record it uses still takes that format", async () => {
