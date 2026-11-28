@@ -97,6 +97,7 @@ those bytes while the workbook is in use; pass a copy if the buffer is reused.
 - The same `Workbook` API as XLSX: `workbook.sheets` (names, visibility), `workbook.definedNames` (BIFF8; a single 3-D reference or area is written as Excel writes it in XLSX: `Sheet!$A$1`, `'My Sheet'!$A$1:$B$2`, `Jan:Mar!$A$1`, whole rows `$1:$2` and columns `$A:$C`, `[1]Sheet!$A$1` for an external workbook, `#REF!` forms for deleted sheets or cells; other formulas `""`), `Workbook.rows` (hidden rows flagged, never skipped; chart and macro sheets have no rows), `Workbook.sheetDetails` (hidden columns, merges, the declared DIMENSIONS).
 - Values: shared strings and labels are `Text` (BIFF5 strings in the workbook's code page via `TextDecoder`; unknown code pages as windows-1252); numbers (NUMBER, RK, MULRK), booleans and error codes keep their type (NaN and infinities are `#NUM!` errors, unknown error codes `#N/A`); formula cells give their cached result (formula text isn't decompiled). Dates and `numFmt` work as in XLSX. Styled blanks are `Empty`.
 - A password-protected workbook, or an encrypted OOXML package in a compound file, fails with `Encrypted`.
+- A row's cells may come in several places (a row split apart, or rows out of order); they are merged in stream order. Each cell record out of its row's place costs an offset kept until the sheet's rows are emitted, so past `maxDisplacedRecords` (1 048 576) of them in one sheet the read fails with `LimitExceeded`.
 
 ## XLSB behaviour
 
