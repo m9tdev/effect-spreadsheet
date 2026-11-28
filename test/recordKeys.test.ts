@@ -156,7 +156,8 @@ describe("recordKeys: hostile inputs stay linear", () => {
   // At most 3 `used` lookups per key, counted on the work meter: exact,
   // whatever the machine's load (the time it took raced the load). The
   // lookups are where colliding names cost more; work the key allocation
-  // doesn't report to the meter isn't seen here.
+  // doesn't report to the meter isn't seen here: scripts/bench/record-keys.ts
+  // times these headers against linear reference work.
   const N = 65536
   const hostile: ReadonlyArray<readonly [string, (n: number) => ReadonlyArray<string>]> = [
     ["n × a", (n) => range(n, () => "a")],

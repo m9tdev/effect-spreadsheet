@@ -4,7 +4,8 @@
  * limits: the rows and cells per turn as counts; linearity as the work
  * meter's counts (exact whatever the load) from n to 16n rows: the reader's
  * own steps, and the compound-file sectors and globals batches of the read.
- * scripts/bench/xls-rows.ts measures the actual time.
+ * Work the meter doesn't see has a coarse guard on the CPU time from n to
+ * 16n rows; scripts/bench/xls-rows.ts measures the actual time.
  */
 import { Effect, Stream } from "effect"
 import { describe, expect, it } from "vitest"
@@ -20,6 +21,10 @@ const ROWS = 65_536
 const SMALL = ROWS / 16
 /** Work for 16n rows over 16 x the work for n rows: exact, so only rounding room. */
 const MAX_STEP_SCALING = 1.01
+/** 16n rows may take less than this many times 16 x the CPU time of n rows: a coarse guard (see its test). */
+const MAX_CPU_SCALING = 4
+/** Rounds of interleaved CPU-time measurements at most (the best of each size counts). */
+const CPU_ROUNDS = 8
 
 /** Drains a sheet's rows: event-loop turns, and the most reader steps between two of them. */
 const drainSteps = (wb: Workbook.Workbook, sheet: number) => {
@@ -45,6 +50,15 @@ const mixedXls = (rows: number) => {
     if (r % 1024 === 512) records.push(X.mulBlank(r, 10, new Array(300).fill(0)), X.mulBlank(r, 5, new Array(300).fill(0)))
   }
   return X.xls({ sheets: [{ name: "Mixed", records }] })
+}
+
+/** CPU time of this process for `repeat` runs, in ms (other processes' load doesn't count, unlike wall time). */
+const cpuMs = async (run: () => Promise<unknown>, repeat: number): Promise<number> => {
+  const start = process.cpuUsage()
+  // progress: k up to repeat
+  for (let k = 0; k < repeat; k++) await run()
+  const used = process.cpuUsage(start)
+  return (used.user + used.system) / 1000
 }
 
 describe("xls: 65 536 rows", () => {
@@ -193,5 +207,33 @@ describe("xls: 65 536 rows", () => {
     expect(big.steps.total()).toBeGreaterThan(ROWS)
     expect(big.steps.total()).toBeLessThan(8 * ROWS)
     expect(big.steps.maxPerTurn()).toBeLessThanOrEqual(BATCH_CELLS + 4109 + 4 * BATCH_RECORDS)
+  }, 300_000)
+
+  // a coarse guard for work the meter doesn't see (a scan that doesn't
+  // report to it): the reader's CPU time from n to 16n rows, best of
+  // interleaved rounds. Linear code measures about 1.0-1.25 alone and up
+  // to 1.8 under load; a reader that walks every row emitted so far every
+  // 64 rows 5-5.8, a fully quadratic one about 12. Smaller excesses are
+  // scripts/bench/xls-rows.ts's to show.
+  it(`read in roughly linear time: 16x the rows take less than ${MAX_CPU_SCALING} x 16x the CPU time`, async () => {
+    const small = await Effect.runPromise(Xls.read(leanXls(SMALL)))
+    const big = await Effect.runPromise(Xls.read(leanXls(ROWS)))
+    const reading = (wb: Workbook.Workbook) => () => Effect.runPromise(Stream.runDrain(Workbook.rows(wb, 0)))
+    let smallMs = Infinity
+    let bigMs = Infinity
+    // progress: r increases up to CPU_ROUNDS; best of each size, interleaved,
+    // until the ratio is under the limit (load only makes a run slower)
+    for (let r = 0; r < CPU_ROUNDS; r++) {
+      // 16 small runs read as many rows as one big run
+      if (r % 2 === 0) {
+        smallMs = Math.min(smallMs, await cpuMs(reading(small), 64))
+        bigMs = Math.min(bigMs, await cpuMs(reading(big), 4))
+      } else {
+        bigMs = Math.min(bigMs, await cpuMs(reading(big), 4))
+        smallMs = Math.min(smallMs, await cpuMs(reading(small), 64))
+      }
+      if (r >= 2 && bigMs / smallMs < MAX_CPU_SCALING) break
+    }
+    expect(bigMs / smallMs, `16n rows ${bigMs.toFixed(0)} ms, 16 x n rows ${smallMs.toFixed(0)} ms (CPU)`).toBeLessThan(MAX_CPU_SCALING)
   }, 300_000)
 })

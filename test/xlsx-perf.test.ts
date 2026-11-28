@@ -20,7 +20,7 @@ import * as Workbook from "../src/Workbook.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
 import { bigXlsx, MIN_ROW_BYTES } from "./helpers/big-xlsx.ts"
 import { counters, metered } from "./helpers/meter.ts"
-import { countYields } from "./helpers/yields.ts"
+import { countYields, longestGap } from "./helpers/yields.ts"
 import { xlsx } from "./helpers/xlsx.ts"
 import { buildZip } from "./helpers/zip.ts"
 
@@ -144,21 +144,33 @@ describe("xlsx: a sheet part in one piece", () => {
  * each custom code is scanned once, as the parse reads it (its length in
  * total, at most one code between two yields), and none while the rows
  * stream.
+ *
+ * The meter only sees the scans that report to it: one that bypasses
+ * `addFormat` (a scan on each style lookup, or one per cell style when the
+ * styles are built) doesn't show there. So the cases with long codes also
+ * keep a coarse wall-clock guard: the longest gap between two event-loop
+ * turns, read and rows together. Such a scan takes 4-11 s in one stretch
+ * here (measured), a healthy read under 10 ms per stretch; the bound sits
+ * far above the latter, so machine load doesn't flip it.
  */
 const SERIAL = 45_000 // 2023-03-15
+const MAX_GAP_MS = 2000
 
-/** The cells' date types, the work of the read (styles included) and that of streaming the rows. */
+/** The cells' date types, the work of the read (styles included) and that of streaming the rows, and the longest gap. */
 const styledCells = async (bytes: Uint8Array) => {
   const read = counters("codes", "characters")
-  const wb = await Effect.runPromise(metered(read, Xlsx.read(bytes)))
   const streaming = counters("codes", "characters")
-  const rows = Array.from(await Effect.runPromise(metered(streaming, Stream.runCollect(Workbook.rows(wb, 0)))))
-  return { dates: rows.flatMap((row) => row.cells.map((c) => Cell.value(c) instanceof Date)), read, streaming }
+  const { value: rows, gapMs } = await longestGap(async () => {
+    const wb = await Effect.runPromise(metered(read, Xlsx.read(bytes)))
+    return Array.from(await Effect.runPromise(metered(streaming, Stream.runCollect(Workbook.rows(wb, 0)))))
+  })
+  return { dates: rows.flatMap((row) => row.cells.map((c) => Cell.value(c) instanceof Date)), read, streaming, gapMs }
 }
 
 describe("xlsx: number formats in the styles part", () => {
   it("many cell styles sharing one long custom code: the code is scanned once", async () => {
-    const XFS = 10_000
+    // a scan per cell style would be 400 M characters
+    const XFS = 40_000
     const long = "a".repeat(10_000)
     // xf 0..XFS-1 use the long code; then a custom date, a built-in date and a built-in number
     const xfs = [...Array.from({ length: XFS }, () => 164), 165, 14, 4]
@@ -172,11 +184,12 @@ describe("xlsx: number formats in the styles part", () => {
       numFmts: { 164: long, 165: "yyyy-mm-dd" },
       xfs
     })
-    const { dates, read, streaming } = await styledCells(bytes)
+    const { dates, read, streaming, gapMs } = await styledCells(bytes)
     expect(dates).toEqual([false, false, true, true, false])
     // the two custom codes, once each: not once per cell style
     expect(read.codes.total()).toBe(long.length + "yyyy-mm-dd".length)
     expect(streaming.codes.total()).toBe(0)
+    expect(gapMs, `longest gap ${gapMs.toFixed(0)} ms`).toBeLessThan(MAX_GAP_MS)
   }, 120_000)
 
   it("many distinct long custom codes: each is scanned once, at most one between two yields", async () => {
@@ -188,16 +201,20 @@ describe("xlsx: number formats in the styles part", () => {
     const filler = "a".repeat(CODE_LENGTH - 1)
     for (let k = 0; k < IDS; k++) numFmts[164 + k] = filler + (k % 2 === 0 ? "d" : "0")
     const xfs = Array.from({ length: IDS }, (_, k) => 164 + k)
+    // 8 rows using every style: a scan per style lookup would be 64 M
+    // characters per row, a few rows per slice of the part
     const cells = xfs.map((_, k) => `<c s="${k}"><v>${SERIAL}</v></c>`).join("")
-    const bytes = await xlsx({ sheets: [{ name: "S", data: `<row r="1">${cells}</row>` }], numFmts, xfs })
-    const { dates, read, streaming } = await styledCells(bytes)
-    expect(dates).toEqual(xfs.map((_, k) => k % 2 === 0))
+    const data = [1, 2, 3, 4, 5, 6, 7, 8].map((r) => `<row r="${r}">${cells}</row>`).join("")
+    const bytes = await xlsx({ sheets: [{ name: "S", data }], numFmts, xfs })
+    const { dates, read, streaming, gapMs } = await styledCells(bytes)
+    expect(dates).toEqual([1, 2, 3, 4, 5, 6, 7, 8].flatMap(() => xfs.map((_, k) => k % 2 === 0)))
     expect(read.codes.total()).toBe(IDS * CODE_LENGTH)
     // a code is longer than a slice of the part, so at most one ends in a slice
     expect(CODE_LENGTH).toBeGreaterThan(SLICE_BYTES)
     expect(read.codes.maxPerTurn()).toBe(CODE_LENGTH)
     expect(read.codes.turns()).toBeGreaterThanOrEqual(IDS)
     expect(streaming.codes.total()).toBe(0)
+    expect(gapMs, `longest gap ${gapMs.toFixed(0)} ms`).toBeLessThan(MAX_GAP_MS)
   }, 120_000)
 
   it("many cell styles with distinct ids: no code scanned for them, the part tokenized a slice per yield", async () => {
