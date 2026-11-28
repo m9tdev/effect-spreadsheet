@@ -3,9 +3,10 @@ import { Effect, Exit, Fiber, Stream } from "effect"
 import * as Scheduler from "effect/Scheduler"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Workbook from "../src/Workbook.ts"
-import { isDefaultScheduler, messageChannelTask, type PostTask, yieldFor, yieldThrough } from "../src/internal/yield.ts"
+import { isDefaultScheduler, messageChannelTask, type PostTask, yieldFor, yieldNow, yieldThrough } from "../src/internal/yield.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
 import { bigXlsx } from "./helpers/big-xlsx.ts"
+import { counter, metered } from "./helpers/meter.ts"
 
 /** A post that runs its tasks on setImmediate and counts them. */
 const countingPost = () => {
@@ -53,6 +54,22 @@ describe("reader yields", () => {
     expect(yieldFor({})).toBe(Effect.yieldNow)
     expect(yieldFor({ setImmediate: 1, MessageChannel: 1 })).toBe(Effect.yieldNow)
     expect(yieldFor({ MessageChannel: noop })).not.toBe(Effect.yieldNow)
+  })
+
+  it("tell the work meter in effect each time, so it can keep the most work between two of them", async () => {
+    const steps = counter("steps")
+    await Effect.runPromise(metered(
+      steps,
+      Effect.gen(function*() {
+        steps.add("steps", 2)
+        yield* yieldNow
+        steps.add("steps", 5)
+        steps.add("records", 9)
+        yield* yieldNow
+        steps.add("steps", 1)
+      })
+    ))
+    expect([steps.turns(), steps.maxPerTurn(), steps.total()]).toEqual([2, 5, 8])
   })
 
   it("resume through the posted task on the default scheduler, once per yield", async () => {

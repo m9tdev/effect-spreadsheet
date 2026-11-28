@@ -10,6 +10,7 @@ import type { Limits } from "../../SpreadsheetLimits.ts"
 import { readRichStr, readWideString } from "../biff12/fields.ts"
 import { type Biff12Record, readRecords } from "../biff12/records.ts"
 import { FixedReader } from "../binary/layout.ts"
+import { WorkMeter } from "../meter.ts"
 import { addFormat, cellStyles, type CellStyles, type NumberFormat } from "../numFmt.ts"
 import { readers } from "../opc.ts"
 import type { Archive, LocatedEntry } from "../zip/archive.ts"
@@ -64,7 +65,7 @@ export const readStyles = (
   limits: Limits,
   maxCellXfs = MAX_CELL_XFS
 ): Effect.Effect<CellStyles, SpreadsheetError> =>
-  Effect.suspend(() => {
+  Effect.flatMap(WorkMeter, (meter) => {
     const custom = new Map<number, NumberFormat>()
     let ids = new Uint16Array(64)
     let count = 0
@@ -97,7 +98,7 @@ export const readStyles = (
           // classified here, a slice per event-loop turn, not on the cells'
           // turn (the rows stream doesn't yield between the cells of a row);
           // a later BrtFmt with the same id wins
-          addFormat(custom, id, code.value)
+          addFormat(custom, id, code.value, meter)
           return undefined
         }
         case BRT_XF: {

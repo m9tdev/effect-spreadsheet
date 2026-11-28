@@ -15,13 +15,14 @@
  *
  * @internal
  */
-import { absurd, type Effect, Result } from "effect"
+import { absurd, Effect, Result } from "effect"
 import { Encrypted, LimitExceeded, MalformedFile, type SpreadsheetError, UnsupportedFormat } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { DefinedName } from "../../Workbook.ts"
 import { readRichString, RecordCursor } from "../biff/cursor.ts"
 import { type BiffRecord, BOF_BIFF5_8, CONTINUE, EOF, RecordReader, readBof } from "../biff/records.ts"
 import { FixedReader } from "../binary/layout.ts"
+import { type Meter, WorkMeter } from "../meter.ts"
 import { addFormat, cellStyles, type CellStyles, type NumberFormat } from "../numFmt.ts"
 import { areaText, BIFF8_GRID, cellText, sheetPrefix } from "../refText.ts"
 import { uniqueSheetNames } from "../sheetNames.ts"
@@ -277,6 +278,8 @@ class GlobalsWalk {
   readonly reader: RecordReader
   readonly limits: Limits
   readonly turn: Turn
+  /** Takes the work of classifying number formats. */
+  readonly meter: Meter
   biff8 = true
   text: Text
   date1904 = false
@@ -294,11 +297,12 @@ class GlobalsWalk {
   /** Pointed at each record whose fixed fields are read. */
   private readonly fields = new FixedReader()
 
-  constructor(stream: Uint8Array, limits: Limits, turn: Turn) {
+  constructor(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter) {
     this.stream = stream
     this.reader = new RecordReader(stream, "workbook globals")
     this.limits = limits
     this.turn = turn
+    this.meter = meter
     this.text = { biff8: true, decoder: textDecoder("windows-1252"), maxLength: limits.maxStringLength }
   }
 
@@ -416,7 +420,7 @@ class GlobalsWalk {
         if (code._tag !== "Ok") return 0
         // classified here (a later FORMAT with the same id wins); the scan
         // costs the code's length
-        addFormat(this.custom, id, code.value)
+        addFormat(this.custom, id, code.value, this.meter)
         return code.value.length
       }
       case XF: {
@@ -594,8 +598,8 @@ class GlobalsWalk {
  * substreams (sheet names made unique, `uniqueSheetNames`), the cell
  * styles and the defined names, one step each.
  */
-function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn): Walk<Globals, SpreadsheetError> {
-  const walk = new GlobalsWalk(stream, limits, turn)
+function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter): Walk<Globals, SpreadsheetError> {
+  const walk = new GlobalsWalk(stream, limits, turn, meter)
   const started = walk.start()
   if (started !== undefined) return Result.fail(started)
   const failed = yield* walk.records()
@@ -630,7 +634,8 @@ function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn): Walk<Glob
 /**
  * Reads the globals of a workbook stream (its first substream), driven in
  * turns of at most `BATCH_BYTES` of cost with a yield to the event loop
- * between them (`drive`). Each turn counts one batch on the work meter.
+ * between them (`drive`). Each turn counts one batch on the work meter, and
+ * the number formats classified count there too.
  */
 export const readGlobals = (stream: Uint8Array, limits: Limits): Effect.Effect<Globals, SpreadsheetError> =>
-  drive((turn) => globalsWalk(stream, limits, turn), BATCH_BYTES, "batches")
+  Effect.flatMap(WorkMeter, (meter) => drive((turn) => globalsWalk(stream, limits, turn, meter), BATCH_BYTES, "batches"))

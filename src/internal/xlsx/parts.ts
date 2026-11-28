@@ -9,6 +9,7 @@
 import { Effect } from "effect"
 import { LimitExceeded, type SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
+import { WorkMeter } from "../meter.ts"
 import { addFormat, cellStyles, type CellStyles, type NumberFormat } from "../numFmt.ts"
 import { parsePart } from "../opc.ts"
 import { malformedIn, type SheetEntry, sheetVisibility } from "../package.ts"
@@ -186,7 +187,8 @@ export const readStyles = (
   archive: Archive,
   entry: LocatedEntry,
   limits: Limits
-): Effect.Effect<CellStyles, SpreadsheetError> => {
+): Effect.Effect<CellStyles, SpreadsheetError> =>
+  Effect.flatMap(WorkMeter, (meter) => {
   // each custom code is classified once, here in the parse (which yields
   // between pieces), not once per cell style after it: one code is at most
   // maxStringLength characters
@@ -203,7 +205,7 @@ export const readStyles = (
           const id = Attr.uint(attributes, "numFmtId", NINE_DIGITS)
           const code = Attr.string(attributes, "formatCode")
           // a later <numFmt> with the same id wins
-          if (typeof id === "number" && code !== undefined) addFormat(custom, id, code)
+          if (typeof id === "number" && code !== undefined) addFormat(custom, id, code, meter)
         }
       },
       "//cellXfs//xf": {
@@ -216,4 +218,4 @@ export const readStyles = (
     }
   })
   return Effect.map(parsePart(archive, entry, handler, limits), () => cellStyles(xfIds, xfIds.length, custom))
-}
+})

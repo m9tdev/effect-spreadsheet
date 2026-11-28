@@ -6,6 +6,7 @@
  * @internal
  */
 import * as Cell from "../Cell.ts"
+import type { Meter } from "./meter.ts"
 
 /** Built-in number formats with a fixed code (ECMA-376 Part 1, §18.8.30). */
 export const BUILTIN_FORMATS: ReadonlyMap<number, string> = new Map([
@@ -114,10 +115,14 @@ export const classify = (code: string): NumberFormat => ({ code, date: isDateCod
 /**
  * Adds the custom format `code` with `id` to `formats`, classified: a later
  * code with the same id wins, and the same code again changes nothing (so
- * it isn't scanned again).
+ * it isn't scanned again). The scan's work, at most the code's length,
+ * goes to `meter`.
  */
-export const addFormat = (formats: Map<number, NumberFormat>, id: number, code: string): void => {
-  if (formats.get(id)?.code !== code) formats.set(id, classify(code))
+export const addFormat = (formats: Map<number, NumberFormat>, id: number, code: string, meter: Meter): void => {
+  if (formats.get(id)?.code !== code) {
+    formats.set(id, classify(code))
+    meter.add("codes", code.length)
+  }
 }
 
 /**

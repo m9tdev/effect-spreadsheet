@@ -2,46 +2,23 @@
  * Custom number formats are classified (date or not) while the styles part
  * is read, a slice per event-loop turn, not when a cell first uses them:
  * a row whose cells use many distinct long codes doesn't block the loop
- * while its rows are streamed. Checked as the longest wall-clock gap
- * between two turns of the loop, with a bound far above what the reader
- * needs (a few ms) and far below what classifying every code in one step
- * takes (over half a second here), so load on the machine doesn't flip it.
+ * while its rows are streamed. Checked on the work meter: each code is
+ * scanned once, while the read takes its slices (at most one code between
+ * two yields), and none while the rows stream.
  */
 import { Effect, Stream } from "effect"
 import { describe, expect, it } from "vitest"
 import type * as Cell from "../src/Cell.ts"
+import { SLICE_BYTES } from "../src/internal/bytes.ts"
 import * as Workbook from "../src/Workbook.ts"
 import * as Xlsb from "../src/xlsb/index.ts"
+import { counter, metered } from "./helpers/meter.ts"
 import * as B from "./helpers/xlsb.ts"
 
 /** Distinct custom codes, one cell style each. */
 const CODES = 120
-/** Characters per code: just under the default `maxStringLength`. */
+/** Characters per code: under the default `maxStringLength`. */
 const CODE_LENGTH = 249_999
-/** Longest gap between two event-loop turns allowed, in ms. */
-const MAX_GAP_MS = 250
-
-/** The longest gap between two turns of the event loop while `run` is in flight, in ms. */
-const longestGap = async <A>(run: () => Promise<A>): Promise<{ value: A; gapMs: number }> => {
-  let running = true
-  let last = performance.now()
-  let gapMs = 0
-  const tick = () => {
-    if (!running) return
-    const now = performance.now()
-    gapMs = Math.max(gapMs, now - last)
-    last = now
-    setImmediate(tick)
-  }
-  setImmediate(tick)
-  try {
-    const value = await run()
-    gapMs = Math.max(gapMs, performance.now() - last)
-    return { value, gapMs }
-  } finally {
-    running = false
-  }
-}
 
 /**
  * A BrtFmt record for format `id`, written straight into bytes (the
@@ -79,17 +56,25 @@ const manyFormats = () => {
 }
 
 describe("xlsb: many long custom number formats", () => {
-  it("a row using every style streams without a long event-loop gap, with dates typed as before", async () => {
+  it("a row using every style streams with no code scanned, each scanned once by the read, with dates typed as before", async () => {
     const bytes = await manyFormats()
-    const wb = await Effect.runPromise(Xlsb.read(bytes))
-    const rows = await longestGap(() => Effect.runPromise(Stream.runCollect(Workbook.rows(wb, 0))))
-    const cells: ReadonlyArray<Cell.Cell> = Array.from(rows.value)[0]!.cells
+    const read = counter("codes")
+    const wb = await Effect.runPromise(metered(read, Xlsb.read(bytes)))
+    const streaming = counter("codes")
+    const rows = await Effect.runPromise(metered(streaming, Stream.runCollect(Workbook.rows(wb, 0))))
+    const cells: ReadonlyArray<Cell.Cell> = Array.from(rows)[0]!.cells
     expect(cells.map((c) => c._tag)).toEqual([
       ...Array.from({ length: CODES }, (_, k) => (k % 2 === 1 ? "Date" : "Number")),
       "Date"
     ])
     expect(cells[1]!.numFmt).toHaveLength(CODE_LENGTH)
     expect(cells[CODES]!.numFmt).toBe("mm-dd-yy")
-    expect(rows.gapMs, `longest gap while streaming rows: ${rows.gapMs.toFixed(0)} ms`).toBeLessThan(MAX_GAP_MS)
+    expect(streaming.total()).toBe(0)
+    expect(read.total()).toBe(CODES * CODE_LENGTH)
+    // a BrtFmt record (2 bytes per character) is longer than a slice of the
+    // part, so at most one ends in a slice
+    expect(2 * CODE_LENGTH).toBeGreaterThan(SLICE_BYTES)
+    expect(read.maxPerTurn()).toBe(CODE_LENGTH)
+    expect(read.turns()).toBeGreaterThanOrEqual(CODES)
   }, 120_000)
 })

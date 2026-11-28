@@ -777,7 +777,7 @@ describe("xls sheet: the rows' work", () => {
     const wb = await Effect.runPromise(Xls.read(X.xls(one(Array.from({ length: 64 }, (_, r) => [0, 1, 2, 3].map((k) => X.mulBlank(r, 4096 * k, xfs))).flat()))))
     // the work meter is told each turn's steps as its pull ends, right before the turn's chunk goes out
     const events: Array<readonly ["steps" | "rows", number]> = []
-    const meter: Meter = { add: (unit, count) => void (unit === "steps" && events.push(["steps", count])) }
+    const meter: Meter = { add: (unit, count) => void (unit === "steps" && events.push(["steps", count])), turn: () => {} }
     await Effect.runPromise(metered(meter, Stream.runForEachArray(Workbook.rows(wb, 0), (chunk) => Effect.sync(() => void events.push(["rows", chunk.length])))))
     const turns: Array<readonly [number, number]> = []
     // progress: k up to events.length

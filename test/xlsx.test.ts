@@ -8,6 +8,7 @@ import type { LimitOverrides } from "../src/SpreadsheetLimits.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Workbook from "../src/Workbook.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
+import { counter } from "./helpers/meter.ts"
 import { failureOf } from "./helpers/run.ts"
 import { sheetXml, type TestWorkbook, xlsx } from "./helpers/xlsx.ts"
 import { buildZip } from "./helpers/zip.ts"
@@ -59,14 +60,17 @@ describe("number formats and serial dates", () => {
     expect(formatFor(500, new Map())).toEqual({ code: undefined, date: false })
   })
 
-  it("custom formats: a later code with the same id wins; the same code again keeps the classified format", () => {
+  it("custom formats: a later code with the same id wins; the same code again keeps the classified format, unscanned", () => {
     const formats = new Map<number, NumberFormat>()
-    addFormat(formats, 164, "0.00")
+    const codes = counter("codes")
+    addFormat(formats, 164, "0.00", codes)
     const first = formats.get(164)
-    addFormat(formats, 164, "0.00")
+    addFormat(formats, 164, "0.00", codes)
     expect(formats.get(164)).toBe(first)
-    addFormat(formats, 164, "yyyy")
+    addFormat(formats, 164, "yyyy", codes)
     expect(formats.get(164)).toEqual({ code: "yyyy", date: true })
+    // the work meter gets the length of each code scanned
+    expect(codes.total()).toBe(8)
   })
 
   it("cell styles: a lookup by style index, undefined past the styles", () => {

@@ -1,25 +1,25 @@
 /**
  * PLAN.md performance check: a 200 000-row XLSX streams with bounded work
- * between event-loop turns, in time linear in its size. Both are checked
- * without wall-clock limits: the work per turn as a count (rows between
- * turns), and linearity as a ratio to reference work in the same process
- * (tokenizing the same sheet part with a handler that does nothing), which
- * machine load slows alike. scripts/bench/xlsx-rows.ts measures the actual
- * pauses.
+ * between event-loop turns, in work linear in its size. Both are checked
+ * on counts, never on the clock: rows between turns of the event loop, and
+ * the work meter's counts (bytes inflated and characters tokenized, in
+ * total and between two of the reader's yields). scripts/bench/xlsx-rows.ts
+ * measures the actual time and pauses.
  */
 import { Effect, Stream } from "effect"
 import * as Result from "effect/Result"
 import { describe, expect, it } from "vitest"
 import * as Cell from "../src/Cell.ts"
+import { SLICE_BYTES } from "../src/internal/bytes.ts"
 import { NO_STYLES } from "../src/internal/numFmt.ts"
 import { sheetRows } from "../src/internal/xlsx/sheet.ts"
-import { parse } from "../src/internal/xml/parse.ts"
 import { open } from "../src/internal/zip/archive.ts"
 import type { InflateRaw } from "../src/internal/zip/inflate.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Workbook from "../src/Workbook.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
 import { bigXlsx, MIN_ROW_BYTES } from "./helpers/big-xlsx.ts"
+import { counters, metered } from "./helpers/meter.ts"
 import { countYields } from "./helpers/yields.ts"
 import { xlsx } from "./helpers/xlsx.ts"
 import { buildZip } from "./helpers/zip.ts"
@@ -28,22 +28,18 @@ import { buildZip } from "./helpers/zip.ts"
 const PIECE_BYTES = 64 * 1024
 const ROWS = 200_000
 /**
- * Reading rows may take at most this many times as long as just
- * tokenizing the part. Measured: 1.5-1.8x idle, 0.9-1.7x with 4 full
- * suites and 8 CPU burners running (load average ~60-75). A reader that
- * rescans all earlier rows measured 22x and fails; one rescanning on every
- * 4th row (5.5x) or less often is near or below what timing can see.
+ * Characters the XML tokenizer examines per byte of the part at most: it
+ * looks at each character once, and at those of a tag's name and
+ * attributes once more (1.78 on this sheet).
  */
-const MAX_RELATIVE = 6
+const CHARACTERS_PER_BYTE = 2
 
-const timed = async (run: () => Promise<unknown>): Promise<number> => {
-  const start = performance.now()
-  await run()
-  return performance.now() - start
-}
+/** The bytes of a part, as the archive hands them out. */
+const partBytes = async (stream: Stream.Stream<Uint8Array, unknown>): Promise<number> =>
+  Array.from(await Effect.runPromise(Stream.runCollect(stream))).reduce((n, piece) => n + piece.length, 0)
 
 describe("xlsx: 200 000 rows", () => {
-  it("stream with at most one piece of rows between event-loop turns, in linear time", async () => {
+  it("stream with at most one piece of rows between event-loop turns, in linear work", async () => {
     const bytes = await bigXlsx(ROWS)
     const wb = await Effect.runPromise(Xlsx.read(bytes))
     let rows = 0
@@ -67,31 +63,26 @@ describe("xlsx: 200 000 rows", () => {
     expect(run.maxPerTurn).toBeLessThanOrEqual(perPiece)
     expect(run.yields).toBeGreaterThanOrEqual(ROWS / perPiece)
 
-    // linear: compared with tokenizing the same part, best of 3, interleaved
-    // in alternating order
+    // linear, on the work meter: every byte of the part inflated once and
+    // tokenized about once; and at most one piece of it between two yields
     const archive = Result.getOrThrow(open(bytes, SpreadsheetLimits.defaults))
-    const entry = archive.find("xl/worksheets/sheet1.xml")!
-    const ignore = { open: () => undefined, close: () => undefined, text: () => undefined }
-    const reference = () => Effect.runPromise(parse(archive.read(entry, "test"), ignore, SpreadsheetLimits.defaults))
-    const reading = () => Effect.runPromise(Stream.runDrain(Workbook.rows(wb, 0)))
-    let readMs = Infinity
-    let referenceMs = Infinity
-    // progress: r increases up to 3
-    for (let r = 0; r < 3; r++) {
-      if (r % 2 === 0) {
-        referenceMs = Math.min(referenceMs, await timed(reference))
-        readMs = Math.min(readMs, await timed(reading))
-      } else {
-        readMs = Math.min(readMs, await timed(reading))
-        referenceMs = Math.min(referenceMs, await timed(reference))
-      }
-      if (r >= 1 && readMs / referenceMs > 4 * MAX_RELATIVE) break // far off: no need to repeat it
-    }
-    expect(readMs / referenceMs, `rows ${readMs.toFixed(0)} ms, tokenizing ${referenceMs.toFixed(0)} ms`).toBeLessThan(MAX_RELATIVE)
+    const size = await partBytes(archive.read(archive.find("xl/worksheets/sheet1.xml")!, "test"))
+    const work = counters("bytes", "characters")
+    await Effect.runPromise(metered(work, Stream.runDrain(Workbook.rows(wb, 0))))
+    expect(work.bytes.total()).toBe(size)
+    expect(work.characters.total()).toBeGreaterThanOrEqual(size)
+    expect(work.characters.total()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * size)
+    expect(work.bytes.maxPerTurn()).toBeLessThanOrEqual(PIECE_BYTES)
+    expect(work.characters.maxPerTurn()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * PIECE_BYTES)
+    expect(work.characters.turns()).toBeGreaterThanOrEqual(size / PIECE_BYTES)
 
-    // and the details pass over the same sheet
-    const details = await Effect.runPromise(Workbook.sheetDetails(wb, 0))
+    // and the details pass over the same sheet, alike
+    const detailsWork = counters("bytes", "characters")
+    const details = await Effect.runPromise(metered(detailsWork, Workbook.sheetDetails(wb, 0)))
     expect(details.merges).toEqual([])
+    expect([detailsWork.bytes.total(), detailsWork.characters.total()]).toEqual([size, work.characters.total()])
+    expect(detailsWork.characters.maxPerTurn()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * PIECE_BYTES)
+    expect(detailsWork.characters.turns()).toBeGreaterThanOrEqual(size / PIECE_BYTES)
   }, 300_000)
 })
 
@@ -117,12 +108,16 @@ describe("xlsx: a sheet part in one piece", () => {
     const context = { part: "sheet1.xml", strings: undefined, styles: NO_STYLES, date1904: false, limits }
     let rows = 0
     let maxPerPull = 0
+    const work = counters("bytes", "characters")
     const run = await countYields(() =>
-      Effect.runPromise(Stream.runForEachArray(sheetRows(archive.read(archive.find("sheet1.xml")!, "test"), context), (pulled) =>
-        Effect.sync(() => {
-          rows += pulled.length
-          maxPerPull = Math.max(maxPerPull, pulled.length)
-        })))
+      Effect.runPromise(metered(
+        work,
+        Stream.runForEachArray(sheetRows(archive.read(archive.find("sheet1.xml")!, "test"), context), (pulled) =>
+          Effect.sync(() => {
+            rows += pulled.length
+            maxPerPull = Math.max(maxPerPull, pulled.length)
+          }))
+      ))
     )
     expect(rows).toBe(ROWS)
     // each pull tokenizes one piece and emits its rows, after a yield; the
@@ -130,59 +125,39 @@ describe("xlsx: a sheet part in one piece", () => {
     const perPiece = Math.ceil(PIECE_BYTES / 39) + 1
     expect(maxPerPull).toBeLessThanOrEqual(perPiece)
     expect(run.yields).toBeGreaterThanOrEqual(ROWS / perPiece)
+    // on the work meter: the whole part inflated in one go, but tokenized a
+    // slice per yield
+    expect(SLICE_BYTES).toBe(PIECE_BYTES)
+    expect([work.bytes.total(), work.bytes.maxPerTurn()]).toEqual([part.length, part.length])
+    expect(work.characters.total()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * part.length)
+    expect(work.characters.maxPerTurn()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * PIECE_BYTES)
+    expect(work.characters.turns()).toBeGreaterThanOrEqual(part.length / PIECE_BYTES)
   }, 300_000)
 })
-
-/**
- * The longest stretch without an event-loop turn while `run` is in flight,
- * in ms: a setImmediate ticker that re-arms itself notes the time between
- * its runs.
- */
-const longestGap = async (run: () => Promise<unknown>): Promise<number> => {
-  let last = performance.now()
-  let gap = 0
-  let running = true
-  const sample = () => {
-    const now = performance.now()
-    gap = Math.max(gap, now - last)
-    last = now
-  }
-  const tick = () => {
-    if (!running) return
-    sample()
-    setImmediate(tick)
-  }
-  setImmediate(tick)
-  try {
-    await run()
-    sample()
-    return gap
-  } finally {
-    running = false
-  }
-}
 
 /**
  * Styles read before any row is out: classifying number-format codes must
  * not block the event loop for long, whatever the number of cell styles or
  * the length of the codes. Without a per-format bound this work grew with
- * the cell styles times the code length (seconds for a few KB file), or
- * with the total length of the codes in one stretch after the parse.
- * The bound is generous so a loaded machine doesn't fail it: these cases
- * take seconds in one stretch when the work isn't spread out, and a few
- * ms per stretch when it is.
+ * the cell styles times the code length, or came in one stretch after the
+ * parse, with the total length of the codes. Checked on the work meter:
+ * each custom code is scanned once, as the parse reads it (its length in
+ * total, at most one code between two yields), and none while the rows
+ * stream.
  */
-const MAX_GAP_MS = 500
 const SERIAL = 45_000 // 2023-03-15
 
-const cellsOf = async (bytes: Uint8Array) => {
-  const wb = await Effect.runPromise(Xlsx.read(bytes))
-  const rows = Array.from(await Effect.runPromise(Stream.runCollect(Workbook.rows(wb, 0))))
-  return rows.flatMap((row) => row.cells.map((c) => Cell.value(c) instanceof Date))
+/** The cells' date types, the work of the read (styles included) and that of streaming the rows. */
+const styledCells = async (bytes: Uint8Array) => {
+  const read = counters("codes", "characters")
+  const wb = await Effect.runPromise(metered(read, Xlsx.read(bytes)))
+  const streaming = counters("codes", "characters")
+  const rows = Array.from(await Effect.runPromise(metered(streaming, Stream.runCollect(Workbook.rows(wb, 0)))))
+  return { dates: rows.flatMap((row) => row.cells.map((c) => Cell.value(c) instanceof Date)), read, streaming }
 }
 
 describe("xlsx: number formats in the styles part", () => {
-  it("many cell styles sharing one long custom code don't block the event loop", async () => {
+  it("many cell styles sharing one long custom code: the code is scanned once", async () => {
     const XFS = 10_000
     const long = "a".repeat(10_000)
     // xf 0..XFS-1 use the long code; then a custom date, a built-in date and a built-in number
@@ -197,41 +172,39 @@ describe("xlsx: number formats in the styles part", () => {
       numFmts: { 164: long, 165: "yyyy-mm-dd" },
       xfs
     })
-    let dates: Array<boolean> = []
-    const gap = await longestGap(async () => {
-      dates = await cellsOf(bytes)
-    })
+    const { dates, read, streaming } = await styledCells(bytes)
     expect(dates).toEqual([false, false, true, true, false])
-    expect(gap, `longest gap ${gap.toFixed(0)} ms`).toBeLessThan(MAX_GAP_MS)
+    // the two custom codes, once each: not once per cell style
+    expect(read.codes.total()).toBe(long.length + "yyyy-mm-dd".length)
+    expect(streaming.codes.total()).toBe(0)
   }, 120_000)
 
-  it("many distinct long custom codes don't block the event loop", async () => {
+  it("many distinct long custom codes: each is scanned once, at most one between two yields", async () => {
     // 256 codes of 250 000 characters: 64 MB of codes, under the inflate
     // budget of a small file; even ids end in a date letter
     const IDS = 256
+    const CODE_LENGTH = 250_000
     const numFmts: Record<number, string> = {}
-    const filler = "a".repeat(250_000 - 1)
+    const filler = "a".repeat(CODE_LENGTH - 1)
     for (let k = 0; k < IDS; k++) numFmts[164 + k] = filler + (k % 2 === 0 ? "d" : "0")
     const xfs = Array.from({ length: IDS }, (_, k) => 164 + k)
     const cells = xfs.map((_, k) => `<c s="${k}"><v>${SERIAL}</v></c>`).join("")
     const bytes = await xlsx({ sheets: [{ name: "S", data: `<row r="1">${cells}</row>` }], numFmts, xfs })
-    let dates: Array<boolean> = []
-    const gap = await longestGap(async () => {
-      dates = await cellsOf(bytes)
-    })
+    const { dates, read, streaming } = await styledCells(bytes)
     expect(dates).toEqual(xfs.map((_, k) => k % 2 === 0))
-    expect(gap, `longest gap ${gap.toFixed(0)} ms`).toBeLessThan(MAX_GAP_MS)
+    expect(read.codes.total()).toBe(IDS * CODE_LENGTH)
+    // a code is longer than a slice of the part, so at most one ends in a slice
+    expect(CODE_LENGTH).toBeGreaterThan(SLICE_BYTES)
+    expect(read.codes.maxPerTurn()).toBe(CODE_LENGTH)
+    expect(read.codes.turns()).toBeGreaterThanOrEqual(IDS)
+    expect(streaming.codes.total()).toBe(0)
   }, 120_000)
 
-  it("many cell styles with distinct ids don't block the event loop", async () => {
+  it("many cell styles with distinct ids: no code scanned for them, the part tokenized a slice per yield", async () => {
     // 2 500 000 cell styles, each with its own id that has no code (neither
     // custom nor built-in): about 60 MB of styles, under the inflate budget
-    // of a small file; then a custom date code and built-in date and number ids.
-    // Looking up each style's format after the parse is one stretch of up to
-    // a few hundred ms on a loaded machine; building an entry per distinct
-    // id takes seconds. The bound sits between the two.
+    // of a small file; then a custom date code and built-in date and number ids
     const XFS = 2_500_000
-    const MAX_STYLES_GAP_MS = 800
     const xfs = [...Array.from({ length: XFS }, (_, k) => 1000 + k), 165, 14, 4]
     const bytes = await xlsx({
       sheets: [{
@@ -243,11 +216,12 @@ describe("xlsx: number formats in the styles part", () => {
       numFmts: { 165: "yyyy-mm-dd" },
       xfs
     })
-    let dates: Array<boolean> = []
-    const gap = await longestGap(async () => {
-      dates = await cellsOf(bytes)
-    })
+    const { dates, read, streaming } = await styledCells(bytes)
     expect(dates).toEqual([false, false, true, true, false])
-    expect(gap, `longest gap ${gap.toFixed(0)} ms`).toBeLessThan(MAX_STYLES_GAP_MS)
+    // the one custom code; the built-in ids and those without a code are never scanned
+    expect(read.codes.total()).toBe("yyyy-mm-dd".length)
+    expect(read.characters.total()).toBeGreaterThan(20 * XFS)
+    expect(read.characters.maxPerTurn()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * SLICE_BYTES)
+    expect(streaming.codes.total()).toBe(0)
   }, 120_000)
 })

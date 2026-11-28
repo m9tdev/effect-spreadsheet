@@ -73,7 +73,7 @@ describe("drive", () => {
 
   it("counts the work on the meter it finds, in the unit it is given, one per turn", async () => {
     const added: Array<[string, number]> = []
-    await Effect.runPromise(metered({ add: (unit, count) => added.push([unit, count]) }, drive(stepping(25, 1, []), 10, "steps")))
+    await Effect.runPromise(metered({ add: (unit, count) => added.push([unit, count]), turn: () => {} }, drive(stepping(25, 1, []), 10, "steps")))
     expect(added).toEqual([["steps", 1], ["steps", 1], ["steps", 1]])
   })
 

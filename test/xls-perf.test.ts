@@ -1,10 +1,10 @@
 /**
  * A 65 536-row XLS (BIFF8's maximum) streams with bounded work between
  * event-loop turns, in work linear in its size. Checked without wall-clock
- * limits: the rows and cells per turn as counts; linearity as the reader's
- * own step count (on a work meter, exact whatever the load) from n to 16n rows,
- * and, for work outside its loops, as the scaling of its CPU time, with a
- * margin for load.
+ * limits: the rows and cells per turn as counts; linearity as the work
+ * meter's counts (exact whatever the load) from n to 16n rows: the reader's
+ * own steps, and the compound-file sectors and globals batches of the read.
+ * scripts/bench/xls-rows.ts measures the actual time.
  */
 import { Effect, Stream } from "effect"
 import { describe, expect, it } from "vitest"
@@ -12,25 +12,14 @@ import { BATCH_CELLS, BATCH_RECORDS } from "../src/internal/xls/sheet.ts"
 import * as Workbook from "../src/Workbook.ts"
 import * as Xls from "../src/xls/index.ts"
 import { bigXls } from "./helpers/big-xls.ts"
-import { counter, metered } from "./helpers/meter.ts"
+import { counter, counters, metered } from "./helpers/meter.ts"
 import * as X from "./helpers/xls.ts"
 import { countYields } from "./helpers/yields.ts"
 
 const ROWS = 65_536
 const SMALL = ROWS / 16
-/**
- * Reading 16n rows may take at most this many times 16 x the CPU time of n
- * rows. Measured 1.05-1.25 alone and up to 1.8 with 8 runs in parallel
- * plus the full suite; a reader that walks all rows emitted so far every 64
- * rows is 2.6-2.9 alone (about 2 under that load), a quadratic one about 12.
- * Smaller excesses can't be told from load: the step counter checks the
- * reader's own loops exactly.
- */
-const MAX_SCALING = 2.2
-/** Steps for 16n rows over 16 x the steps for n rows: exact, so only rounding room. */
+/** Work for 16n rows over 16 x the work for n rows: exact, so only rounding room. */
 const MAX_STEP_SCALING = 1.01
-/** Rounds of interleaved measurements at most (the best of each size counts). */
-const ROUNDS = 8
 
 /** Drains a sheet's rows: event-loop turns, and the most reader steps between two of them. */
 const drainSteps = (wb: Workbook.Workbook, sheet: number) => {
@@ -56,15 +45,6 @@ const mixedXls = (rows: number) => {
     if (r % 1024 === 512) records.push(X.mulBlank(r, 10, new Array(300).fill(0)), X.mulBlank(r, 5, new Array(300).fill(0)))
   }
   return X.xls({ sheets: [{ name: "Mixed", records }] })
-}
-
-/** CPU time of this process for `repeat` runs, in ms (other processes' load doesn't count, unlike wall time). */
-const cpuMs = async (run: () => Promise<unknown>, repeat: number): Promise<number> => {
-  const start = process.cpuUsage()
-  // progress: k up to repeat
-  for (let k = 0; k < repeat; k++) await run()
-  const used = process.cpuUsage(start)
-  return (used.user + used.system) / 1000
 }
 
 describe("xls: 65 536 rows", () => {
@@ -195,25 +175,23 @@ describe("xls: 65 536 rows", () => {
     expect(big / (16 * small), `16n rows ${big} steps, n rows ${small} steps`).toBeLessThan(MAX_STEP_SCALING)
   }, 300_000)
 
-  it("read in linear time: 16x the rows take about 16x the CPU time", async () => {
-    const small = await Effect.runPromise(Xls.read(leanXls(SMALL)))
-    const big = await Effect.runPromise(Xls.read(leanXls(ROWS)))
-    const reading = (wb: Workbook.Workbook) => () => Effect.runPromise(Stream.runDrain(Workbook.rows(wb, 0)))
-    let smallMs = Infinity
-    let bigMs = Infinity
-    // progress: r increases up to ROUNDS; best of each size, interleaved,
-    // until the ratio is under the limit (load only makes a run slower)
-    for (let r = 0; r < ROUNDS; r++) {
-      // 16 small runs read as many rows as one big run; 4 of those for a measurable time
-      if (r % 2 === 0) {
-        smallMs = Math.min(smallMs, await cpuMs(reading(small), 64))
-        bigMs = Math.min(bigMs, await cpuMs(reading(big), 4))
-      } else {
-        bigMs = Math.min(bigMs, await cpuMs(reading(big), 4))
-        smallMs = Math.min(smallMs, await cpuMs(reading(small), 64))
-      }
-      if (r >= 2 && bigMs / smallMs < MAX_SCALING) break
+  it("read in linear work in every unit: 16x the rows take 16x the work, at most a batch of steps per turn", async () => {
+    const work = async (rows: number) => {
+      const meter = counters("sectors", "batches", "steps", "codes")
+      const wb = await Effect.runPromise(metered(meter, Xls.read(leanXls(rows))))
+      await Effect.runPromise(metered(meter, Stream.runDrain(Workbook.rows(wb, 0))))
+      return meter
     }
-    expect(bigMs / smallMs, `16n rows ${bigMs.toFixed(0)} ms, 16 x n rows ${smallMs.toFixed(0)} ms (CPU)`).toBeLessThan(MAX_SCALING)
+    const small = await work(SMALL)
+    const big = await work(ROWS)
+    // progress: one unit per iteration
+    for (const unit of ["sectors", "batches", "steps", "codes"] as const) {
+      expect(big[unit].total(), unit).toBeLessThanOrEqual(16 * small[unit].total() * MAX_STEP_SCALING)
+    }
+    // a sector per 512 bytes of the file, and a few steps per record
+    expect(small.sectors.total()).toBeGreaterThan((14 * SMALL) / 512)
+    expect(big.steps.total()).toBeGreaterThan(ROWS)
+    expect(big.steps.total()).toBeLessThan(8 * ROWS)
+    expect(big.steps.maxPerTurn()).toBeLessThanOrEqual(BATCH_CELLS + 4109 + 4 * BATCH_RECORDS)
   }, 300_000)
 })
