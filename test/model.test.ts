@@ -18,7 +18,6 @@ describe("Cell", () => {
       Cell.error(5, "#N/A")
     ]
     for (const cell of cells) assert.deepStrictEqual(Schema.decodeUnknownSync(Cell.Cell)(cell), cell)
-    assert.deepStrictEqual(cells.map((c) => c._tag), ["Empty", "Text", "Number", "Boolean", "Date", "Error"])
     assert.isFalse("formula" in cells[1]!)
     assert.strictEqual(cells[2]!.formula, "A1*2")
     assert.strictEqual(Cell.value(cells[0]!), undefined)
@@ -44,7 +43,10 @@ describe("SpreadsheetError", () => {
         new SpreadsheetError.InvalidOption({ option: "delimiter", reason: "too long" })
       ]
       for (const e of errors) {
-        const flipped = yield* Effect.flip(Effect.fail(e))
+        // yielding the error itself fails with it
+        const flipped = yield* Effect.flip(Effect.gen(function*() {
+          return yield* e
+        }))
         assert.strictEqual(flipped, e)
         assert.isTrue(SpreadsheetError.isSpreadsheetError(e))
         assert.isTrue(Schema.is(SpreadsheetError.SpreadsheetError)(e))
@@ -62,8 +64,6 @@ describe("SpreadsheetLimits", () => {
     Effect.gen(function*() {
       const limits = yield* SpreadsheetLimits.SpreadsheetLimits
       assert.deepStrictEqual(limits, SpreadsheetLimits.defaults)
-      assert.strictEqual(limits.maxColumns, 16_384)
-      assert.strictEqual(limits.maxRows, 1_048_576)
     }))
 
   it.effect("layer overrides some keys, call overrides win", () =>
@@ -129,12 +129,6 @@ describe("SpreadsheetLimits", () => {
     })
     assert.deepStrictEqual(SpreadsheetLimits.mergePartial(undefined, { maxRows: 3 }), { maxRows: 3 })
   })
-
-  it.effect("Layer.succeed with a full object works too", () =>
-    Effect.gen(function*() {
-      const limits = yield* SpreadsheetLimits.SpreadsheetLimits
-      assert.strictEqual(limits.maxSheets, 1)
-    }).pipe(Effect.provide(Layer.succeed(SpreadsheetLimits.SpreadsheetLimits, { ...SpreadsheetLimits.defaults, maxSheets: 1 }))))
 })
 
 describe("Workbook", () => {

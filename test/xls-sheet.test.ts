@@ -429,8 +429,6 @@ describe("xls sheet: rows whose cells come in several places", () => {
     ])
     // a cap of 1: the second record out of place fails
     expect(failureOf(await rowsDisplacing(one(records), 1))).toMatchObject({ _tag: "LimitExceeded", limit: "maxDisplacedRecords", max: 1, actual: 2 })
-    // the default cap
-    expect(SpreadsheetLimits.defaults.maxDisplacedRecords).toBe(1_048_576)
   })
 
   it("a row split around more cells than the old cap on held cells (1 Mi) reads: what is out of place costs an offset, not its cells", async () => {

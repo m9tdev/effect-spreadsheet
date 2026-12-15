@@ -2,7 +2,6 @@
 import { Effect, Exit } from "effect"
 import { describe, expect, it } from "vitest"
 import type { LimitOverrides } from "../src/SpreadsheetLimits.ts"
-import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Xls from "../src/xls/index.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
 import { failureOf } from "./helpers/run.ts"
@@ -24,8 +23,9 @@ const readXls = (bytes: Uint8Array, limits: LimitOverrides) => Effect.runPromise
 const readXlsx = (bytes: Uint8Array, limits: LimitOverrides) => Effect.runPromise(Effect.exit(Xlsx.read(bytes, { limits })))
 
 describe("maxDefinedNames", () => {
-  it("has a default far above real workbooks' defined names", () => {
-    expect(SpreadsheetLimits.defaults.maxDefinedNames).toBe(500_000)
+  it("the default reads as many names as the most-named real workbooks (5 576, in an XLS)", async () => {
+    const read = await readXls(xlsNames(5_576), {})
+    expect(Exit.isSuccess(read) && read.value.definedNames.length).toBe(5_576)
   })
 
   it("xls: names up to the limit are read; one more fails with LimitExceeded", async () => {

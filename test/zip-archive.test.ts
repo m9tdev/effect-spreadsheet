@@ -497,7 +497,7 @@ describe("zip archive: hostile input", () => {
     const bare = (entry: ZipEntry) =>
       // @ts-expect-error a directory entry isn't a located entry
       archive.read(entry, "test")
-    expect(typeof bare).toBe("function")
+    void bare
   })
 
   it("layout problems fail at open: overlap, duplicate names, bad local headers, data past the end", async () => {
