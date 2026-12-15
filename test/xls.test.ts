@@ -54,8 +54,12 @@ describe("xls fields", () => {
     expect([1252, 1251, 1200, 932, 10000, 65001, 28592, 437, 850].map(codepageLabel)).toEqual([
       "windows-1252", "windows-1251", "utf-16le", "shift_jis", "macintosh", "utf-8", "iso-8859-2", "windows-1252", "windows-1252"
     ])
-    for (const label of ["windows-1251", "shift_jis", "macintosh", "iso-8859-2", "ibm866", "koi8-r", "gbk", "big5", "euc-kr", "windows-874"]) {
-      expect(() => new TextDecoder(label), label).not.toThrow()
+    // every code page given a label of its own gets one TextDecoder knows: a misspelt label would decode as windows-1252
+    // (28602 is left out: ISO-8859-12 was never published, so no file uses it)
+    const windows = Array.from({ length: 9 }, (_, k) => 1250 + k)
+    const iso = Array.from({ length: 16 }, (_, k) => 28591 + k).filter((page) => page !== 28602)
+    for (const page of [...windows, ...iso, 1200, 1201, 65001, 874, 932, 936, 949, 950, 866, 20866, 21866, 10000, 32768]) {
+      expect(() => new TextDecoder(codepageLabel(page)), String(page)).not.toThrow()
     }
   })
 })

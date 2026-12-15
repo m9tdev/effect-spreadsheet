@@ -211,7 +211,7 @@ describe("Workbook.rows and sheetDetails: the call's overrides on the workbook's
       const plain: ValidLimits = SpreadsheetLimits.defaults
       // @ts-expect-error mergeValid takes ValidLimits as its base
       mergeValid(SpreadsheetLimits.defaults, undefined)
-      assert.strictEqual(plain, SpreadsheetLimits.defaults)
+      void plain
       const valid = yield* resolveLimits()
       assert.strictEqual(mergeValid(valid, undefined), valid)
       const merged: SpreadsheetLimits.Limits = mergeValid(valid, { maxRows: 1, maxColumns: undefined })
