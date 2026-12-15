@@ -71,6 +71,11 @@ Read PLAN.md first. This is the project's rulebook.
 - Corpus files are committed only if their license allows it. Everything
   else goes in the gitignored `test/corpus/.cache`. Committed fixtures are
   synthetic (made-up content) and must stay that way.
+- Every test must be able to fail on a real bug. No tautological tests:
+  asserting a mock returns what it was set up to return, restating a
+  constant or the implementation, checking what the type checker already
+  enforces, or only checking that code runs without asserting behaviour.
+  Simple tests that cover real behaviour are fine.
 - `pnpm check` (tsc) and `pnpm test` must pass before any merge.
 
 ## Process
