@@ -142,11 +142,20 @@ export type Detect =
  * What invalid bytes do: with `fatal: false` they become U+FFFD; with
  * `fatal: true` they are the error `invalid` makes, given the byte offset
  * of the first ill-formed UTF-8 sequence (undefined in other encodings,
- * which the platform validates without saying where).
+ * which the platform validates without saying where) and `before`: in
+ * UTF-8, the text of the valid bytes before that sequence that no earlier
+ * call returned (so all the text before the error, however the input is
+ * split); in other encodings, "".
  */
 export type OnInvalid<E> =
   | { readonly fatal: false }
-  | { readonly fatal: true; readonly invalid: (offset: number | undefined) => E }
+  | { readonly fatal: true; readonly invalid: (offset: number | undefined, before: string) => E }
+
+/** Invalid bytes, as {@link OnInvalid} is given them. */
+interface Invalid {
+  readonly offset: number | undefined
+  readonly before: string
+}
 
 /**
  * How decoded bytes are checked: not at all (`fatal: false`), or by the
@@ -154,10 +163,10 @@ export type OnInvalid<E> =
  * validator then finds where the first invalid sequence starts; valid
  * input never runs it.
  */
-type Check<E> =
+type Check =
   | { readonly _tag: "None" }
-  | { readonly _tag: "Utf8"; readonly invalid: (offset: number | undefined) => E }
-  | { readonly _tag: "Platform"; readonly invalid: (offset: number | undefined) => E }
+  | { readonly _tag: "Utf8" }
+  | { readonly _tag: "Platform" }
 
 /**
  * Where a {@link TextInput} is:
@@ -168,11 +177,11 @@ type Check<E> =
  *   until there are enough to choose between the two;
  * - `Decoding`: decoding with the chosen encoding.
  */
-type Phase<E> =
+type Phase =
   | Held<"Starting">
   | { readonly _tag: "Ascii" }
   | Held<"Choosing">
-  | Decoding<E>
+  | Decoding
 
 interface Held<Tag extends string> {
   readonly _tag: Tag
@@ -180,13 +189,16 @@ interface Held<Tag extends string> {
   bytes: number
 }
 
-interface Decoding<E> {
+interface Decoding {
   readonly _tag: "Decoding"
   readonly decoder: TextDecoder
-  readonly check: Check<E>
+  readonly check: Check
 }
 
 const NOTHING: Result.Result<string, never> = Result.succeed("")
+
+/** Reads the valid UTF-8 before an invalid sequence, on the failure path only; keeps every U+FEFF, as the chosen decoder does. */
+const prefixDecoder = new TextDecoder("utf-8", { ignoreBOM: true })
 
 /** Reads ASCII: its text is as long as the bytes only if they are all ASCII. */
 const asciiDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
@@ -215,7 +227,7 @@ const asciiText = (bytes: Uint8Array): string | undefined => {
  * their own mark.
  */
 export class TextInput<E = never> {
-  private phase: Phase<E> = { _tag: "Starting", parts: [], bytes: 0 }
+  private phase: Phase = { _tag: "Starting", parts: [], bytes: 0 }
   private readonly detect: Detect
   private readonly onInvalid: OnInvalid<E>
   /** Bytes decoded so far, a dropped byte-order mark included. */
@@ -232,15 +244,23 @@ export class TextInput<E = never> {
 
   /** Decodes a chunk: the text available so far, or the error for invalid bytes. */
   push(bytes: Uint8Array): Result.Result<string, E> {
-    return this.step(bytes, false)
+    return this.result(this.step(bytes, false))
   }
 
   /** Flushes at the end of the input: an incomplete trailing sequence is U+FFFD, or the error. */
   end(): Result.Result<string, E> {
-    return this.step(new Uint8Array(0), true)
+    return this.result(this.step(new Uint8Array(0), true))
   }
 
-  private step(bytes: Uint8Array, last: boolean): Result.Result<string, E> {
+  private result(out: Result.Result<string, Invalid>): Result.Result<string, E> {
+    const onInvalid = this.onInvalid
+    // only a fatal decoder fails
+    return Result.isSuccess(out) || !onInvalid.fatal
+      ? out as Result.Result<string, never>
+      : Result.fail(onInvalid.invalid(out.failure.offset, out.failure.before))
+  }
+
+  private step(bytes: Uint8Array, last: boolean): Result.Result<string, Invalid> {
     const phase = this.phase
     switch (phase._tag) {
       case "Starting": {
@@ -266,7 +286,7 @@ export class TextInput<E = never> {
    * stay offsets into the input (and it can't start a sequence cut at a
    * chunk's end).
    */
-  private start(head: Uint8Array, last: boolean): Result.Result<string, E> {
+  private start(head: Uint8Array, last: boolean): Result.Result<string, Invalid> {
     const bom = bomEncoding(head)
     if (bom === "utf-8") {
       this.consumed = 3
@@ -279,7 +299,7 @@ export class TextInput<E = never> {
   }
 
   /** Hands ASCII on; from the first other byte on, holds the bytes back or, if there are enough, chooses the encoding. */
-  private ascii(bytes: Uint8Array, last: boolean): Result.Result<string, E> {
+  private ascii(bytes: Uint8Array, last: boolean): Result.Result<string, Invalid> {
     const all = asciiText(bytes)
     if (all !== undefined) {
       this.consumed += bytes.length
@@ -289,30 +309,32 @@ export class TextInput<E = never> {
     const before = asciiDecoder.decode(bytes.subarray(0, at))
     this.consumed += at
     this.phase = { _tag: "Choosing", parts: [], bytes: 0 }
-    return Result.map(this.step(bytes.subarray(at), last), (text) => before + text)
+    return Result.mapBoth(this.step(bytes.subarray(at), last), {
+      onSuccess: (text) => before + text,
+      onFailure: (invalid) => ({ offset: invalid.offset, before: before + invalid.before })
+    })
   }
 
   /** Starts decoding with `encoding`. */
-  private begin(encoding: string): Decoding<E> {
-    const onInvalid = this.onInvalid
-    const check: Check<E> = !onInvalid.fatal
+  private begin(encoding: string): Decoding {
+    const check: Check = !this.onInvalid.fatal
       ? { _tag: "None" }
-      : { _tag: encoding === "utf-8" ? "Utf8" : "Platform", invalid: onInvalid.invalid }
+      : { _tag: encoding === "utf-8" ? "Utf8" : "Platform" }
     // UTF-8 keeps every U+FEFF (ignoreBOM: true), as `start` drops its mark;
     // other decoders drop a leading mark of their own encoding
     const utf8 = encoding === "utf-8"
     const decoder = new TextDecoder(encoding, { fatal: check._tag !== "None", ignoreBOM: utf8 })
-    const phase: Decoding<E> = { _tag: "Decoding", decoder, check }
+    const phase: Decoding = { _tag: "Decoding", decoder, check }
     this.phase = phase
     return phase
   }
 
   /** Decodes `bytes` (and flushes, if `last`), checked as the phase says. */
   private decode(
-    phase: Decoding<E>,
+    phase: Decoding,
     bytes: Uint8Array,
     last: boolean
-  ): Result.Result<string, E> {
+  ): Result.Result<string, Invalid> {
     const { check, decoder } = phase
     switch (check._tag) {
       case "None":
@@ -321,7 +343,7 @@ export class TextInput<E = never> {
         try {
           return Result.succeed(decodeAll(decoder, bytes, last))
         } catch {
-          return Result.fail(check.invalid(undefined))
+          return Result.fail({ offset: undefined, before: "" })
         }
       case "Utf8": {
         let text: string
@@ -330,7 +352,7 @@ export class TextInput<E = never> {
         } catch {
           // the decoder threw, so the validator finds an invalid sequence
           const at = this.invalidAt(bytes, last)
-          return Result.fail(check.invalid(at < 0 ? undefined : at))
+          return Result.fail({ offset: at < 0 ? undefined : at, before: this.validBefore(bytes, at) })
         }
         this.advance(bytes)
         return Result.succeed(text)
@@ -357,6 +379,20 @@ export class TextInput<E = never> {
     return at < 0 ? -1 : this.consumed - carried.length + at
   }
 
+  /**
+   * The text of the bytes before the invalid sequence at input offset `at`
+   * that no earlier call returned: a sequence the bytes before `bytes` left
+   * unfinished, then `bytes` up to `at`. All of them are valid, and they end
+   * where a sequence starts. Empty when the invalid sequence is that
+   * unfinished one (it starts before `bytes`).
+   */
+  private validBefore(bytes: Uint8Array, at: number): string {
+    if (at < this.consumed) return ""
+    const pending = unfinished(this.tail)
+    const valid = bytes.subarray(0, at - this.consumed)
+    return prefixDecoder.decode(pending.length === 0 ? valid : concat([pending, valid], pending.length + valid.length))
+  }
+
   /** Counts `bytes` as decoded, and keeps the last 3 decoded bytes. */
   private advance(bytes: Uint8Array): void {
     const n = bytes.length
@@ -367,6 +403,24 @@ export class TextInput<E = never> {
       this.tail = joined.subarray(Math.max(0, joined.length - 3))
     }
   }
+}
+
+const EMPTY = new Uint8Array(0)
+
+/**
+ * The bytes of the UTF-8 sequence that valid UTF-8 ending in `tail` (its
+ * last 3 bytes) leaves unfinished, or none: from the last byte that isn't
+ * a continuation byte, if the sequence it starts needs more bytes.
+ */
+const unfinished = (tail: Uint8Array): Uint8Array => {
+  // progress: i goes down from tail.length - 1 to 0
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const b = tail[i]!
+    if ((b & 0xC0) === 0x80) continue
+    const length = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1
+    return i + length > tail.length ? tail.subarray(i) : EMPTY
+  }
+  return EMPTY
 }
 
 /** `bytes` decoded in stream mode, then the decoder flushed if `last`. */
