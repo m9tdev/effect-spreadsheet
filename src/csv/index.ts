@@ -57,7 +57,7 @@ export interface ReadOptions {
   readonly delimiter?: string | undefined
   /**
    * Default `false`: every value is a `Text` cell. With `true`:
-   * `TRUE`/`FALSE` (any case) become `Boolean`; decimal numbers (optional
+   * `TRUE`/`FALSE` (any ASCII case) become `Boolean`; decimal numbers (optional
    * sign, fraction and exponent, e.g. `1.`, `.5`, `1e21`; no extra leading
    * zeros in the integer part (`007` stays text); at most 15 digits before
    * the exponent, not counting zeros before the first non-zero digit
