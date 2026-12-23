@@ -31,6 +31,9 @@
  * `<c>` isn't matched, its `<v>` children are, and an `<x>` inside it or
  * inside a `<v>` is skipped with its subtree, its text included.
  *
+ * Of an `mc:AlternateContent`, wherever it is, one branch is read (see
+ * `Alternates`). The others are skipped like an element on a `skip` path.
+ *
  * Matching keeps one small state per open element: the set of path steps
  * its children may match, as a bit mask (at most 30 distinct steps, and
  * 30 paths, in all), and whether they are inside an opaque element. Paths
@@ -41,6 +44,7 @@
  * @internal
  */
 import type { SpreadsheetError } from "../../SpreadsheetError.ts"
+import { Alternates } from "./alternates.ts"
 import type { XmlAttributes, XmlElement, XmlHandler } from "./tokenizer.ts"
 
 /** What a rule returns: nothing to go on, or the error that stops tokenizing. */
@@ -177,6 +181,7 @@ export const rulesHandler = (rules: XmlRules): XmlHandler => {
   const lastState: Array<number> = [0]
   const lastMatched: Array<number> = [0]
   let depth = 0
+  const alternates = new Alternates()
   return {
     open: (name, attributes, element) => {
       const from = states[depth]!
@@ -216,28 +221,25 @@ export const rulesHandler = (rules: XmlRules): XmlHandler => {
         lastState[at] = state
         lastMatched[at] = hit
       }
-      if (hit !== 0) {
-        if ((hit & forbidden) !== 0) return rules.malformed(forbid[31 - Math.clz32(hit & -hit)]![1])
-        if ((hit & skipped) !== 0) {
-          // its end tag doesn't come: the depth stays
+      if ((hit & forbidden) !== 0) return rules.malformed(forbid[31 - Math.clz32(hit & -hit)]![1])
+      // on a skip path; inside an opaque element, where nothing can match
+      // inside it either; or a branch of an mc:AlternateContent not to read
+      if ((hit & skipped) !== 0 || (hit === 0 && state === OPAQUE) || !alternates.enter(name, attributes, at)) {
+        // its end tag doesn't come: the depth stays
+        element.skip()
+        return undefined
+      }
+      // progress: each iteration clears the lowest bit left (paths in their order)
+      for (let rest = hit >>> first; rest !== 0; rest &= rest - 1) {
+        const open = opens[31 - Math.clz32(rest & -rest)]
+        const opened = open === undefined ? undefined : open(attributes, element)
+        if (opened === "skip") {
+          // as for a skip path: no more opens, and its end tag doesn't come
+          alternates.leave(at)
           element.skip()
           return undefined
         }
-        // progress: each iteration clears the lowest bit left (paths in their order)
-        for (let rest = hit >>> first; rest !== 0; rest &= rest - 1) {
-          const open = opens[31 - Math.clz32(rest & -rest)]
-          const opened = open === undefined ? undefined : open(attributes, element)
-          if (opened === "skip") {
-            // as for a skip path: no more opens, and its end tag doesn't come
-            element.skip()
-            return undefined
-          }
-          if (opened !== undefined) return opened
-        }
-      } else if (state === OPAQUE) {
-        // inside an opaque element, and nothing can match inside it either
-        element.skip()
-        return undefined
+        if (opened !== undefined) return opened
       }
       depth = at
       states[at] = state
@@ -246,6 +248,7 @@ export const rulesHandler = (rules: XmlRules): XmlHandler => {
     },
     close: (_, text) => {
       const hit = matched[depth]!
+      alternates.leave(depth)
       depth--
       // progress: each iteration clears the lowest bit left (paths in their order)
       for (let rest = hit; rest !== 0; rest &= rest - 1) {

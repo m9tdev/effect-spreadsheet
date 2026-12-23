@@ -967,6 +967,83 @@ describe("xlsx: sheet details", () => {
   })
 })
 
+describe("xlsx: mc:AlternateContent, one branch of it is read", () => {
+  /** Two branches as another application writes them: its own version of the content, and the one for everyone else. */
+  const either = (choice: string, fallback: string) =>
+    `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="hs" ` +
+    `xmlns:hs="http://schemas.haansoft.com/office/spreadsheet/8.0">${choice}</mc:Choice><mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent>`
+  const cells = (rows: ReadonlyArray<Workbook.Row>) => rows.map((r) => r.cells.map((c) => [c._tag, Cell.value(c), c.numFmt]))
+
+  it("styles: a style given in both branches counts once, so later styles keep their index", async () => {
+    const { sheets } = await readOk({
+      xfs: [],
+      stylesExtra: `<numFmts>${either(`<numFmt numFmtId="200" formatCode="0.0"/><numFmt numFmtId="201" formatCode="yyyy"/>`, `<numFmt numFmtId="200" formatCode="0.0"/>`)}</numFmts>` +
+        `<cellXfs>${either(`<xf numFmtId="0" hs:applyExtension="1"/>`, `<xf numFmtId="0"/>`)}<xf numFmtId="14"/><xf numFmtId="201"/></cellXfs>`,
+      sheets: [{ name: "S", data: `<row><c s="1"><v>45000</v></c><c s="2"><v>1</v></c><c s="3"><v>1</v></c></row>` }]
+    })
+    expect(cells(sheets[0]!)).toEqual([[["Date", new Date("2023-03-15T00:00:00Z"), "mm-dd-yy"], ["Number", 1, undefined], ["Number", 1, undefined]]])
+  })
+
+  it("workbook and shared strings: sheets, names, the date system and strings come from the branch read", async () => {
+    const { wb, sheets } = await readOk({
+      workbookXml: `${either(`<workbookPr/>`, `<workbookPr date1904="1"/>`)}${either(`<workbookPr date1904="0"/>`, ``)}` +
+        `<sheets>${either(`<sheet name="A" r:id="rId1"/>`, `<sheet name="A" r:id="rId1"/>`)}<sheet name="B" r:id="rId2"/></sheets>` +
+        `<definedNames>${either(`<definedName name="N">A!A1</definedName>`, `<definedName name="N">A!A2</definedName>`)}</definedNames>`,
+      sharedStringsXml: `<sst xmlns="x">${either(`<si><t>one</t></si>`, `<si><t>one</t></si>`)}<si><t>t</t>${either(`<t>WO</t>`, `<t>wo</t>`)}</si></sst>`,
+      xfs: [14],
+      sheets: [{ name: "A", data: `<row><c t="s"><v>1</v></c><c s="0"><v>1</v></c></row>` }, { name: "B" }]
+    })
+    expect(wb.sheets.map((s) => s.name)).toEqual(["A", "B"])
+    expect(wb.definedNames.map((n) => [n.name, n.formula])).toEqual([["N", "A!A2"]])
+    expect(cells(sheets[0]!)).toEqual([[["Text", "two", undefined], ["Date", new Date("1904-01-02T00:00:00Z"), "mm-dd-yy"]]])
+  })
+
+  it("worksheets: rows, cells, inline text and layout come from the branch read", async () => {
+    // both branches give the same row: reading both would be a row out of order, or a cell too many
+    const bytes = await xlsx({
+      sheets: [{
+        name: "S",
+        raw: `<worksheet xmlns="x">${either(`<dimension ref="A1:Z9"/>`, `<dimension ref="A1:B2"/>`)}` +
+          `<cols>${either(`<col min="5" max="5" hidden="1"/>`, `<col min="2" max="2" hidden="1"/>`)}</cols>` +
+          `<sheetData>${either(`<row r="1"><c r="A1"><v>9</v></c></row>`, `<row r="1"><c r="A1"><v>1</v></c></row>`)}` +
+          `<row r="2">${either(`<c><v>8</v></c>`, `<c><v>2</v></c>`)}<c t="inlineStr"><is><t>x</t>${either(`<t>Y</t>`, `<t>y</t>`)}</is></c></row></sheetData>` +
+          `<mergeCells>${either(`<mergeCell ref="E5:F6"/>`, `<mergeCell ref="A1:A2"/>`)}</mergeCells></worksheet>`
+      }]
+    })
+    const layout = await Effect.runPromise(Effect.flatMap(Xlsx.read(bytes), (wb) => Workbook.sheetDetails(wb, 0)))
+    expect(layout).toEqual({
+      hiddenColumns: [{ first: 1, last: 1 }],
+      merges: [{ firstRow: 0, firstColumn: 0, lastRow: 1, lastColumn: 0 }],
+      dimension: { firstRow: 0, firstColumn: 0, lastRow: 1, lastColumn: 1 }
+    })
+    const read = await readExit(bytes)
+    expect(Exit.isSuccess(read) && values(read.value.sheets[0]!)).toEqual([[0, false, [[0, "Number", 1]]], [1, false, [[0, "Number", 2], [1, "Text", "xy"]]]])
+  })
+
+  it("the branch not read is still checked: its limits and its markup", async () => {
+    const book = (choice: string): TestWorkbook => ({
+      xfs: [],
+      stylesExtra: `<cellXfs>${either(choice, `<xf numFmtId="0"/>`)}</cellXfs>`,
+      sheets: [{ name: "S", data: `<row><c s="0"><v>1</v></c></row>` }]
+    })
+    const limits = { maxXmlDepth: 20, maxXmlAttributes: 8, maxStringLength: 300 }
+    expect(cells((await readOk(book(`<xf><a b="1">text</a></xf>`), limits)).sheets[0]!)).toEqual([[["Number", 1, undefined]]])
+    const over: ReadonlyArray<readonly [limit: string, choice: string]> = [
+      ["maxXmlDepth", "<a>".repeat(20) + "</a>".repeat(20)],
+      ["maxXmlAttributes", `<a ${Array.from({ length: 9 }, (_, k) => `a${k}="1"`).join(" ")}/>`],
+      ["maxStringLength", `<a>${"x".repeat(301)}</a>`],
+      ["maxStringLength", `<a b="${"x".repeat(301)}"/>`]
+    ]
+    for (const [limit, choice] of over) expect(await errorOf(book(choice), limits), choice).toMatchObject({ _tag: "LimitExceeded", limit })
+    for (const choice of ["<a></b>", "<a>", "<a b=1/>", "&bad;", "<a b='1' b='2'/>"]) {
+      expect(await errorOf(book(choice)), choice).toMatchObject({ _tag: "MalformedFile", part: "xl/styles.xml" })
+    }
+    // the bytes it inflates to count too
+    expect(await errorOf(book(`<a>${" ".repeat(1000)}</a>`.repeat(200)), { maxDecompressedBytes: 100_000 }))
+      .toMatchObject({ _tag: "LimitExceeded", limit: "maxDecompressedBytes" })
+  })
+})
+
 describe("xlsx: hostile and broken files", () => {
   const sheet = (data: string): TestWorkbook => ({ sheets: [{ name: "S", data }] })
 

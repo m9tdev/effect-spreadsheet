@@ -18,7 +18,8 @@
  *   and only their direct text counts. The `<is>`'s text is rich text: its
  *   `<t>` elements, leaving out phonetic runs (`<rPh>`).
  * - The layout: `<dimension>`, `<col>` and `<mergeCell>` anywhere outside
- *   the sheet data, as wrappers such as `mc:AlternateContent` may hold them.
+ *   the sheet data, as wrappers such as `mc:AlternateContent` may hold them
+ *   (of which one branch is read, here and in the sheet data).
  * - An `<extLst>` is skipped whole, wherever it is: in the worksheet, a row,
  *   a cell or an inline string. Each opaque element needs its own path to it.
  *

@@ -285,3 +285,127 @@ describe("xml path rules: opaque elements", () => {
     expect(run(`<a><b>x<y>z</y></b></a>`, ["/a/b"], { rule }).log).toEqual([`/a/b "xz"`])
   })
 })
+
+describe("xml path rules: mc:AlternateContent", () => {
+  const X14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+  const X15 = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+  const MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  const STRICT = "http://purl.oclc.org/ooxml/spreadsheetml/main"
+  /** The `n` of each `<i>` read, in a document that binds m, s, p and q to namespaces known here, and u and w to others. */
+  const read = (content: string): string => {
+    const { log, error } = run(
+      `<r xmlns="${MAIN}" xmlns:m="${MAIN}" xmlns:s="${STRICT}" xmlns:p="${X14}" xmlns:q="${X15}" xmlns:u="urn:u" xmlns:w="urn:w">${content}</r>`,
+      ["//i"],
+      { rule: (_, log) => ({ open: (attributes) => void log.push(attributes[0]![1]) }) }
+    )
+    expect(error, content).toBeUndefined()
+    return log.join("")
+  }
+  const ac = (...branches: ReadonlyArray<string>) => `<mc:AlternateContent>${branches.join("")}</mc:AlternateContent>`
+  const choice = (requires: string, content: string) => `<mc:Choice Requires="${requires}">${content}</mc:Choice>`
+  const fallback = (content: string) => `<mc:Fallback>${content}</mc:Fallback>`
+  const i = (n: number) => `<i n="${n}"/>`
+
+  it("the first Choice whose namespaces are all known, else the Fallback, else nothing", () => {
+    const cases: ReadonlyArray<readonly [content: string, read: string]> = [
+      [ac(choice("p", i(1)), fallback(i(2))), "1"],
+      [ac(choice("q", i(1)), fallback(i(2))), "1"],
+      [ac(choice("m", i(1)), fallback(i(2))), "1"],
+      [ac(choice("s", i(1)), fallback(i(2))), "1"],
+      [ac(choice("u", i(1)), fallback(i(2))), "2"],
+      // several Choices: the first known one, and only that one
+      [ac(choice("u", i(1)), choice("p", i(2)), choice("q", i(3)), fallback(i(4))), "2"],
+      [ac(choice("u", i(1)), choice("w", i(2)), fallback(i(3))), "3"],
+      // every namespace it names has to be known
+      [ac(choice(" p  q ", i(1)), fallback(i(2))), "1"],
+      [ac(choice("p u", i(1)), fallback(i(2))), "2"],
+      [ac(choice("u p", i(1)), fallback(i(2))), "2"],
+      // a prefix that isn't bound is not known, whatever it is called
+      [ac(choice("x14", i(1)), fallback(i(2))), "2"],
+      // without a Fallback
+      [ac(choice("p", i(1))), "1"],
+      [ac(choice("u", i(1))), ""],
+      // a Choice that requires nothing
+      [ac(`<mc:Choice>${i(1)}</mc:Choice>`, fallback(i(2))), "1"],
+      // a self-closing branch is a branch: read, it gives nothing; not read, it changes nothing
+      [ac(`<mc:Choice Requires="p"/>`, fallback(i(1))), ""],
+      [ac(`<mc:Choice Requires="u"/>`, fallback(i(1))), "1"],
+      [ac(choice("u", i(1)), `<mc:Fallback/>`), ""],
+      ["<mc:AlternateContent/>" + i(1), "1"]
+    ]
+    for (const [content, expected] of cases) {
+      expect(read(content), content).toBe(expected)
+      // and what is around it is read all the same
+      expect(read(i(8) + content + i(9)), content).toBe(`8${expected}9`)
+    }
+  })
+
+  it("nested: each one is decided on its own, and the outer one goes on after it", () => {
+    const inner = (known: number, other: number) => ac(choice("p", i(known)), fallback(i(other)))
+    expect(read(ac(choice("p", inner(1, 2) + i(3)), fallback(i(4))))).toBe("13")
+    expect(read(ac(choice("u", inner(1, 2)), fallback(`<x>${inner(3, 4)}</x>${ac(choice("u", i(5)), fallback(i(6)))}`)))).toBe("36")
+    expect(read(ac(choice("u", inner(1, 2)), choice("p", i(3)), fallback(inner(4, 5))))).toBe("3")
+  })
+
+  it("a Choice or a Fallback that isn't a child of an AlternateContent is an element like any other", () => {
+    expect(read(choice("u", i(1)) + fallback(i(2)))).toBe("12")
+    expect(read(ac(choice("p", `${choice("u", i(1))}<x>${fallback(i(2))}</x>`)))).toBe("12")
+    // nor next to one that has ended, whose branch bound a prefix
+    expect(read(`${ac(`<mc:Fallback xmlns:n="${X14}">${i(1)}</mc:Fallback>`)}<x>${choice("u", i(2))}</x>`)).toBe("12")
+  })
+
+  it("prefixes: any for the elements; those in Requires by the namespace bound where the Choice is", () => {
+    expect(read(`<AlternateContent><z:Choice Requires="u">${i(1)}</z:Choice><Fallback>${i(2)}</Fallback></AlternateContent>`)).toBe("2")
+    // bound on the Choice itself, on the AlternateContent, or on an element around it: the nearest one counts
+    expect(read(ac(`<mc:Choice Requires="n" xmlns:n="${X14}">${i(1)}</mc:Choice>`, fallback(i(2))))).toBe("1")
+    expect(read(`<mc:AlternateContent xmlns:u="${X14}">${choice("u", i(1))}${fallback(i(2))}</mc:AlternateContent>`)).toBe("1")
+    // only xmlns:u binds u
+    expect(read(`<x xlink:u="${X14}">${ac(choice("u", i(1)), fallback(i(2)))}</x>`)).toBe("2")
+    expect(read(`<x xmlns:p="urn:p"><y>${ac(choice("p", i(1)), fallback(i(2)))}</y></x>`)).toBe("2")
+    expect(read(`<x xmlns:p="urn:p"><y xmlns:p="${X15}">${ac(choice("p", i(1)), fallback(i(2)))}</y></x>`)).toBe("1")
+  })
+
+  it("a prefix is bound only up to its element's end, skipped or not", () => {
+    const known = ac(choice("p", i(1)), fallback(i(2)))
+    const other = ac(choice("n", i(1)), fallback(i(2)))
+    expect(read(`<x xmlns:p="urn:p" xmlns:n="${X14}"><y/></x><x xmlns:p="urn:p" xmlns:n="${X14}"/>${known}${other}`)).toBe("12")
+    // with an AlternateContent, or another binding, ending inside that element first
+    expect(read(`<x xmlns:p="urn:p">${known}</x>${known}`)).toBe("21")
+    expect(read(`<x xmlns:p="urn:p"><y xmlns:n="${X14}"/></x>${known}${other}`)).toBe("12")
+    // on a branch that isn't read
+    expect(read(ac(`<mc:Choice Requires="u" xmlns:n="${X14}" xmlns:p="urn:p"/>`, fallback(known + other)))).toBe("12")
+    // on an element its rule skips
+    const rule = (path: string, log: Array<string>): XmlRule => ({
+      open: (attributes) => {
+        if (path === "//s") return "skip"
+        log.push(attributes[0]![1])
+        return undefined
+      }
+    })
+    const skipped = `<r><s xmlns:n="${X14}"><i n="0"/></s>${other}</r>`
+    expect(run(skipped, ["//i", "//s"], { rule })).toEqual({ log: ["2"], error: undefined })
+  })
+
+  it("a forbidden element in a branch that isn't read is not an error; in the one read it is", () => {
+    const bad = "<bad/>"
+    const forbid = { "//bad": "bad" }
+    expect(run(`<r>${ac(choice("u", bad), fallback(""))}</r>`, [], { forbid }).error).toBeUndefined()
+    expect(run(`<r>${ac(choice("u", ""), fallback(bad))}</r>`, [], { forbid }).error).toMatchObject({ reason: "bad" })
+  })
+
+  it("the text of a branch that isn't read is left out of an enclosing element's text", () => {
+    const rule = (_: string, log: Array<string>): XmlRule => ({
+      open: (_, element) => element.collect(),
+      close: (text) => void log.push(String(text))
+    })
+    expect(run(`<r><t>a${ac(choice("u", "b"), fallback("c"))}d</t></r>`, ["//t"], { rule }).log).toEqual(["acd"])
+  })
+
+  it("inside an opaque element: one branch, for the paths that go through it", () => {
+    const { log } = run(`<r><o>${ac(choice("u", i(1)), fallback(i(2)))}</o></r>`, ["//o//i"], {
+      opaque: ["//o"],
+      rule: (_, log) => ({ open: (attributes) => void log.push(attributes[0]![1]) })
+    })
+    expect(log).toEqual(["2"])
+  })
+})

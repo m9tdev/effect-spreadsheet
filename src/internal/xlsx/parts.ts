@@ -45,8 +45,9 @@ export interface WorkbookPart {
  * A `<sheets>` inside `<sheets>`, or a `<definedName>` inside a defined
  * name, is MalformedFile: it would end the sheet list early, or replace the
  * open name. The elements are read wherever they sit (a `<sheet>` anywhere
- * inside a `<sheets>`), as wrappers such as `mc:AlternateContent` may hold
- * them, but not in an extension list (`EXTENSIONS`).
+ * inside a `<sheets>`), as wrappers such as `mc:AlternateContent` (of which
+ * one branch is read) may hold them, but not in an extension list
+ * (`EXTENSIONS`).
  */
 export const readWorkbookPart = (
   archive: Archive,
