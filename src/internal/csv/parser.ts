@@ -300,9 +300,11 @@ export const infer = (column: number, value: string): Cell.Cell => {
     return Cell.text(column, value)
   }
   if (value.length === 4 || value.length === 5) {
-    const upper = value.toUpperCase()
-    if (upper === "TRUE") return Cell.boolean(column, true)
-    if (upper === "FALSE") return Cell.boolean(column, false)
+    // toLowerCase, not toUpperCase: no non-ASCII character lower-cases to a
+    // letter of these words, while U+017F (long s) upper-cases to "S"
+    const lower = value.toLowerCase()
+    if (lower === "true") return Cell.boolean(column, true)
+    if (lower === "false") return Cell.boolean(column, false)
   }
   if (first === 0x23 && ERRORS.has(value)) return Cell.error(column, value)
   return Cell.text(column, value)

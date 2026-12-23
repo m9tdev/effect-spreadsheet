@@ -7,6 +7,7 @@ import * as Spreadsheet from "../src/Spreadsheet.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import * as Workbook from "../src/Workbook.ts"
 import { chunksOf, csvAoa, csvExit, csvRows, csvUntilError, enc, failureOf, toAoa } from "./helpers/run.ts"
+import { infer } from "../src/internal/csv/parser.ts"
 import { countYields } from "./helpers/yields.ts"
 
 describe("csv: structure", () => {
@@ -447,6 +448,35 @@ describe("csv: type inference", () => {
       ["Text", "x"],
       ["Number", 3]
     ])
+  })
+
+  it("booleans only from the ASCII words: a long s (U+017F) in false stays text", async () => {
+    const rows = await Effect.runPromise(csvRows("fal\u017Fe,FAL\u017FE,tru\u017F,FALSE,True\n", { inferTypes: true }))
+    assert.deepStrictEqual(rows[0]!.cells.map((c) => [c._tag, Cell.value(c)]), [
+      ["Text", "fal\u017Fe"],
+      ["Text", "FAL\u017FE"],
+      ["Text", "tru\u017F"],
+      ["Boolean", false],
+      ["Boolean", true]
+    ])
+  })
+
+  it("booleans: no UTF-16 unit but the ASCII letter, in either case, fits any position of true or false", () => {
+    const wrong: Array<string> = []
+    for (const word of ["true", "false"]) {
+      for (const base of [word, word.toUpperCase()]) {
+        // progress: pos and u increase to fixed bounds
+        for (let pos = 0; pos < word.length; pos++) {
+          const letter = word.charCodeAt(pos)
+          for (let u = 0; u <= 0xFFFF; u++) {
+            const value = base.slice(0, pos) + String.fromCharCode(u) + base.slice(pos + 1)
+            const isBoolean = infer(0, value)._tag === "Boolean"
+            if (isBoolean !== (u === letter || u === letter - 0x20)) wrong.push(`${value} (U+${u.toString(16)})`)
+          }
+        }
+      }
+    }
+    assert.deepStrictEqual(wrong, [])
   })
 
   it("number inference as documented in the README: exponents, bare fractions, -0, finite only", async () => {
