@@ -447,6 +447,23 @@ describe("biff record cursor", () => {
     expect(read([[2, 0, 1, ...units(A)], [1, ...units(TRAIL)]])).toBe("a\uFFFD")
     // a lead and a trail in the wrong order
     expect(read([[2, 0, 1, ...units(TRAIL)], [1, ...units(LEAD)]])).toBe("\uFFFD\uFFFD")
+    // a lone trail that ends a segment, then one that starts the next: neither is a lead
+    expect(read([[3, 0, 1, ...units(A, 0xDC00)], [1, ...units(0xDC00)]])).toBe("a\uFFFD\uFFFD")
+  })
+
+  it("only the surrogate ranges pair up across a boundary: leads D800-DBFF, trails DC00-DFFF", () => {
+    // the edges of both ranges, split
+    expect(read([[2, 0, 1, ...units(0xD800)], [1, ...units(0xDC00)]])).toBe("\u{10000}")
+    expect(read([[2, 0, 1, ...units(0xDBFF)], [1, ...units(0xDFFF)]])).toBe("\u{10FFFF}")
+    // just outside: D7FF is a character of its own, and so is E000
+    expect(read([[2, 0, 1, ...units(0xD7FF)], [1, ...units(0xDC00)]])).toBe("\uD7FF\uFFFD")
+    expect(read([[2, 0, 1, ...units(LEAD)], [1, ...units(0xE000)]])).toBe("\uFFFD\uE000")
+    // a lead is no trail, even the last one: it pairs with what follows it
+    expect(read([[3, 0, 1, ...units(LEAD)], [1, ...units(0xDBFF, 0xDFFF)]])).toBe("\uFFFD\u{10FFFF}")
+  })
+
+  it("a pair joined across one boundary leaves nothing held for the next", () => {
+    expect(read([[4, 0, 1, ...units(A, LEAD)], [1, ...units(TRAIL)], [1, ...units(B)]])).toBe("a\u{1F600}b")
   })
 
   it("a U+FEFF is a character: at the start of the string and at the start of a later segment", () => {
