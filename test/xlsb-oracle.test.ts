@@ -96,9 +96,13 @@ const toSerial = (date: Date, date1904: boolean): number => {
   return serial < 61 ? (ms - Date.UTC(1899, 11, 31)) / DAY_MS : serial
 }
 
-/** Serials that are no real date, so they stay numbers for us (docs/xlsb-oracle-differences.md). */
-const notADate = (serial: number, date1904: boolean): boolean =>
-  serial < 0 || serial >= (date1904 ? 2_958_466 - 1462 : 2_958_466) || (!date1904 && serial >= 60 && serial < 61)
+/** Serials that are no real date once rounded to the millisecond, so they stay numbers for us (docs/xlsb-oracle-differences.md). */
+const notADate = (serial: number, date1904: boolean): boolean => {
+  if (serial < 0) return true
+  // the range and day 60 are checked on the serial rounded to the millisecond
+  const ms = Math.round(serial * DAY_MS)
+  return ms >= (date1904 ? 2_958_466 - 1462 : 2_958_466) * DAY_MS || (!date1904 && ms >= 60 * DAY_MS && ms < 61 * DAY_MS)
+}
 
 const a1 = (r: Workbook.Range): string => {
   const first = `${columnName(r.firstColumn)}${r.firstRow + 1}`
