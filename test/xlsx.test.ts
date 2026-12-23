@@ -1,7 +1,7 @@
 import { Effect, Exit, Stream } from "effect"
 import { describe, expect, it } from "vitest"
 import * as Cell from "../src/Cell.ts"
-import { addFormat, cellStyles, classify, isDateCode, type NumberFormat, serialToDate } from "../src/internal/numFmt.ts"
+import { addFormat, cellStyles, classify, isDateCode, numberCell, type NumberFormat, serialToDate } from "../src/internal/numFmt.ts"
 import { columnName, parseCellRef, parseRange } from "../src/internal/refs.ts"
 import * as Spreadsheet from "../src/Spreadsheet.ts"
 import type { LimitOverrides } from "../src/SpreadsheetLimits.ts"
@@ -97,6 +97,26 @@ describe("number formats and serial dates", () => {
     expect(iso(-1)).toBeUndefined()
     expect(iso(0, true)).toBe("1904-01-01T00:00:00.000Z")
     expect(iso(46024.5208333333, true)).toBe("2030-01-03T12:30:00.000Z")
+  })
+
+  it("serials are rounded to the millisecond before the range and the fictional day 60 are checked", () => {
+    const iso = (s: number, d1904 = false) => serialToDate(s, d1904)?.toISOString()
+    // 1e-10 day is under 0.01 ms, so these round onto the boundary
+    expect(iso(59.9999999999)).toBeUndefined() // rounds to day 60
+    expect(iso(60.9999999999)).toBe("1900-03-01T00:00:00.000Z") // rounds to day 61
+    expect(iso(2958465.999999999)).toBeUndefined() // rounds to 10000-01-01
+    expect(iso(2957003.999999999, true)).toBeUndefined() // 1904 system: rounds to 10000-01-01
+    // 1e-8 day is 0.864 ms, so these round to the last millisecond before the boundary
+    expect(iso(59.99999999)).toBe("1900-02-28T23:59:59.999Z")
+    expect(iso(60.99999999)).toBeUndefined()
+    expect(iso(2958465.99999999)).toBe("9999-12-31T23:59:59.999Z")
+    expect(iso(2957003.99999999, true)).toBe("9999-12-31T23:59:59.999Z")
+    // a negative serial has no date, even one that rounds to 0
+    expect(iso(-1e-12)).toBeUndefined()
+    expect(iso(-1e-12, true)).toBeUndefined()
+    // the cell stays a number
+    const dateFormat: NumberFormat = { code: "yyyy-mm-dd", date: true }
+    expect(numberCell(0, 2958465.999999999, dateFormat, false)).toMatchObject({ _tag: "Number", value: 2958465.999999999 })
   })
 })
 

@@ -198,19 +198,26 @@ const END_1904 = END_1900 - 1462
 /**
  * A serial date as a `Date` (wall-clock time as UTC), rounded to the
  * millisecond; `undefined` outside Excel's range (negative, or past
- * 9999-12-31).
+ * 9999-12-31 once rounded).
+ *
+ * The serial is rounded to the millisecond first, and the range and the
+ * missing day below are checked on the rounded value, so a serial just under
+ * a boundary that rounds onto it falls on the boundary's side
+ * (2958465.999999999 has no `Date`; 60.9999999999 is 1900-03-01). A negative
+ * serial has no `Date`, even one that rounds to 0.
  *
  * 1900 system: serial 1 is 1900-01-01. Excel counts a 29 February 1900
  * that never existed (serial 60), so serials from 61 on are one day off a
  * plain day count, and serials below 60 use 1899-12-31 as day 0. Serial 60
- * itself (that day, with any time) has no `Date`: `undefined`, so the cell
- * stays a number.
+ * itself (that day, with any time that doesn't round to the next day) has no
+ * `Date`: `undefined`, so the cell stays a number.
  *
  * 1904 system: serial 0 is 1904-01-01.
  */
 export const serialToDate = (serial: number, date1904: boolean): Date | undefined => {
   if (!Number.isFinite(serial) || serial < 0) return undefined
-  if (date1904) return serial >= END_1904 ? undefined : new Date(EPOCH_1904 + Math.round(serial * DAY_MS))
-  if (serial >= END_1900 || (serial >= 60 && serial < 61)) return undefined
-  return new Date((serial < 60 ? EPOCH_1900_EARLY : EPOCH_1900) + Math.round(serial * DAY_MS))
+  const ms = Math.round(serial * DAY_MS)
+  if (date1904) return ms >= END_1904 * DAY_MS ? undefined : new Date(EPOCH_1904 + ms)
+  if (ms >= END_1900 * DAY_MS || (ms >= 60 * DAY_MS && ms < 61 * DAY_MS)) return undefined
+  return new Date((ms < 60 * DAY_MS ? EPOCH_1900_EARLY : EPOCH_1900) + ms)
 }
