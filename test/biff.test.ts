@@ -449,6 +449,13 @@ describe("biff record cursor", () => {
     expect(read([[2, 0, 1, ...units(TRAIL)], [1, ...units(LEAD)]])).toBe("\uFFFD\uFFFD")
   })
 
+  it("a U+FEFF is a character: at the start of the string and at the start of a later segment", () => {
+    expect(read([[2, 0, 1, ...units(0xFEFF, A)]])).toBe("\uFEFFa")
+    expect(read([[2, 0, 1, ...units(A)], [1, ...units(0xFEFF)]])).toBe("a\uFEFF")
+    expect(read([[2, 0, 0, A], [1, ...units(0xFEFF)]])).toBe("a\uFEFF")
+    expect(read([[2, 0, 1], [1, ...units(0xFEFF, 0xFEFF)]])).toBe("\uFEFF\uFEFF")
+  })
+
   it("8-bit characters are code units: 0x80-0x9F are C1 controls, not windows-1252", () => {
     const r = cursorOf([new Uint8Array([3, 0, 0, 0x80, 0x93, 0x9F])])
     expect(textOf(readRichString(r, 100))).toBe("\u0080\u0093\u009F")

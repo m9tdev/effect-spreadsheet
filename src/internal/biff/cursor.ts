@@ -20,8 +20,12 @@
 import { ok, type StringRead, tooLongString, TRUNCATED } from "../binary/layout.ts"
 import { CONTINUE } from "./records.ts"
 
-/** One UTF-16LE decoder for all 16-bit strings (decoding keeps no state between calls). */
-export const utf16 = new TextDecoder("utf-16le")
+/**
+ * One UTF-16LE decoder for all 16-bit strings (decoding keeps no state
+ * between calls). A U+FEFF that starts the characters is text, as anywhere
+ * else in them: these strings have no byte-order mark (`ignoreBOM`).
+ */
+export const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true })
 
 /**
  * "Compressed" (8-bit) characters are the low bytes of UTF-16 code units:

@@ -350,6 +350,15 @@ describe("xlsb reader", () => {
     expect(values(sheets[0]!)).toEqual([[2, true, [[1, "Text", "x"]]]])
   })
 
+  it("a leading U+FEFF is kept in shared strings, inline strings and sheet names", async () => {
+    const { wb, sheets } = await readOk({
+      sheets: [{ name: "\uFEFFSheet", part: B.sheetBin([B.rowHdr(0), B.isst(0, 0), B.cellSt(1, "\uFEFFinline")]) }],
+      strings: ["\uFEFFshared"]
+    })
+    expect(wb.sheets[0]!.name).toBe("\uFEFFSheet")
+    expect(values(sheets[0]!)).toEqual([[0, false, [[0, "Text", "\uFEFFshared"], [1, "Text", "\uFEFFinline"]]]])
+  })
+
   it("rows can be streamed again, with other limits", async () => {
     const wb = await Effect.runPromise(Xlsb.read(await B.xlsb(one([B.rowHdr(0), B.rk(0, B.rkInt(1)), B.rowHdr(1), B.rk(0, B.rkInt(2))]))))
     const twice = await Effect.runPromise(Effect.zip(Stream.runCollect(Workbook.rows(wb, 0)), Stream.runCollect(Workbook.rows(wb, "s"))))

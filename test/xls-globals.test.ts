@@ -663,6 +663,15 @@ describe("xls globals: 16-bit text", () => {
     })
     expect(await texts(wb)).toEqual(["a\u{1F600}b"])
   })
+
+  it("a leading U+FEFF is kept in shared strings, LABEL cells and sheet names", async () => {
+    const wb = await read({
+      globals: [X.sst(["\uFEFFshared"])],
+      sheets: [{ name: "\uFEFFSheet", records: [X.labelSst(0, 0, 0, 0), X.label(0, 1, 0, "\uFEFFlabel")] }]
+    })
+    expect(wb.sheets[0]!.name).toBe("\uFEFFSheet")
+    expect(await texts(wb)).toEqual(["\uFEFFshared", "\uFEFFlabel"])
+  })
 })
 
 describe("xls globals: VB module BOUNDSHEETs", () => {
