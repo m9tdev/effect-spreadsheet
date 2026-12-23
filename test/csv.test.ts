@@ -450,12 +450,13 @@ describe("csv: type inference", () => {
     ])
   })
 
-  it("booleans only from the ASCII words: a long s (U+017F) in false stays text", async () => {
-    const rows = await Effect.runPromise(csvRows("fal\u017Fe,FAL\u017FE,tru\u017F,FALSE,True\n", { inferTypes: true }))
+  it("booleans only from the ASCII words: a long s (U+017F) in false, or a combining accent after true, stays text", async () => {
+    const rows = await Effect.runPromise(csvRows("fal\u017Fe,FAL\u017FE,tru\u017F,true\u0301,FALSE,True\n", { inferTypes: true }))
     assert.deepStrictEqual(rows[0]!.cells.map((c) => [c._tag, Cell.value(c)]), [
       ["Text", "fal\u017Fe"],
       ["Text", "FAL\u017FE"],
       ["Text", "tru\u017F"],
+      ["Text", "true\u0301"],
       ["Boolean", false],
       ["Boolean", true]
     ])
