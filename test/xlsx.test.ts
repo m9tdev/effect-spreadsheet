@@ -896,16 +896,16 @@ describe("xlsx: sheet details", () => {
     })
   })
 
-  it("a column record is a <col> in a <cols>: a bare <col> is not read", async () => {
+  it("a column record is a <col> in a <cols>, below any wrapper there: a bare <col> is not read", async () => {
     const bytes = await xlsx({
       sheets: [{
         name: "S",
-        raw: `<worksheet xmlns="x"><col min="2" max="2" hidden="1"/><x><col min="3" max="3" hidden="1"/></x><cols><col min="4" max="4" hidden="1"/></cols>` +
+        raw: `<worksheet xmlns="x"><col min="2" max="2" hidden="1"/><x><col min="3" max="3" hidden="1"/></x><cols><col min="4" max="4" hidden="1"/><x><col min="6" max="6" hidden="1"/></x></cols>` +
           `<sheetData/><col min="5" max="5" hidden="1"/></worksheet>`
       }]
     })
     const exit = await details(bytes)
-    expect(Exit.isSuccess(exit) && exit.value).toEqual({ hiddenColumns: [{ first: 3, last: 3 }], merges: [] })
+    expect(Exit.isSuccess(exit) && exit.value).toEqual({ hiddenColumns: [{ first: 3, last: 3 }, { first: 5, last: 5 }], merges: [] })
   })
 
   it("the <xdr:col> elements of form control anchors aren't column records, nor counted against maxColumns", async () => {
