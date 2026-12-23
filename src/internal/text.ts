@@ -1,7 +1,7 @@
 /**
  * Bytes -> text for the text formats (CSV, XML): a UTF-8 validator, the
  * encoding detection, and one incremental decoder that sniffs a byte-order
- * mark (and, for CSV, the encoding) before decoding. Multibyte characters
+ * mark (and, for CSV, the encoding) as it goes. Multibyte characters
  * split across chunks are carried over by `TextDecoder`'s `stream` mode.
  *
  * @internal
@@ -54,8 +54,14 @@ export const firstInvalidUtf8 = (bytes: Uint8Array, complete: boolean): number =
   return -1
 }
 
-/** Bytes buffered before deciding the encoding in `"bom-utf16-utf8-1252"` mode. */
+/**
+ * Most bytes looked at to tell UTF-8 from windows-1252, from the first
+ * non-ASCII byte on, in `"bom-utf16-utf8-1252"` mode.
+ */
 export const DETECT_BYTES = 64 * 1024
+
+/** The first bytes looked at for UTF-16 without a byte-order mark. */
+const UTF16_BYTES = 4096
 
 /** The encoding a byte-order mark names, if `head` starts with one. */
 export const bomEncoding = (head: Uint8Array): string | undefined => {
@@ -67,38 +73,66 @@ export const bomEncoding = (head: Uint8Array): string | undefined => {
 }
 
 /**
- * Picks an encoding from the first bytes: the one a byte-order mark names,
- * else UTF-16 if every other byte is mostly NUL, else UTF-8 if the bytes
- * are valid UTF-8, else windows-1252. `complete` says `head` is the whole
- * input (so a multibyte sequence cut at its end is invalid).
+ * UTF-16 without a byte-order mark, if every other one of the first
+ * {@link UTF16_BYTES} bytes is mostly NUL, as in mostly-ASCII text.
  */
-export const detectEncoding = (head: Uint8Array, complete: boolean): string => {
-  const n = head.length
-  const bom = bomEncoding(head)
-  if (bom !== undefined) return bom
-  // UTF-16 without a BOM: mostly-ASCII text has a NUL in every other byte.
-  const sample = Math.min(n, 4096) & ~1
-  if (sample >= 4) {
-    let evenZeros = 0
-    let oddZeros = 0
-    // progress: i += 2 up to `sample`
-    for (let i = 0; i < sample; i += 2) {
-      if (head[i] === 0) evenZeros++
-      if (head[i + 1] === 0) oddZeros++
-    }
-    const pairs = sample / 2
-    if (oddZeros >= pairs * 0.4 && evenZeros <= pairs * 0.05) return "utf-16le"
-    if (evenZeros >= pairs * 0.4 && oddZeros <= pairs * 0.05) return "utf-16be"
+const utf16Encoding = (head: Uint8Array): string | undefined => {
+  const sample = Math.min(head.length, UTF16_BYTES) & ~1
+  if (sample < 4) return undefined
+  let evenZeros = 0
+  let oddZeros = 0
+  // progress: i += 2 up to `sample`
+  for (let i = 0; i < sample; i += 2) {
+    if (head[i] === 0) evenZeros++
+    if (head[i + 1] === 0) oddZeros++
   }
-  return firstInvalidUtf8(head, complete) < 0 ? "utf-8" : "windows-1252"
+  const pairs = sample / 2
+  if (oddZeros >= pairs * 0.4 && evenZeros <= pairs * 0.05) return "utf-16le"
+  if (evenZeros >= pairs * 0.4 && oddZeros <= pairs * 0.05) return "utf-16be"
+  return undefined
 }
+
+/** The offset of the first non-ASCII byte, or the length if there is none. */
+const firstNonAscii = (bytes: Uint8Array): number => {
+  const n = bytes.length
+  let i = 0
+  // progress: i increases up to n
+  while (i < n && bytes[i]! < 0x80) i++
+  return i
+}
+
+/**
+ * UTF-8 or windows-1252, for the bytes from the first non-ASCII one on:
+ * UTF-8 if the first {@link DETECT_BYTES} of them are valid UTF-8.
+ * `complete` says `bytes` goes on to the end of the input (so with fewer
+ * bytes than that, a multibyte sequence cut at its end is invalid).
+ */
+const utf8Or1252 = (bytes: Uint8Array, complete: boolean): string => {
+  // with enough bytes the reader chooses before it knows whether more follow
+  const invalid = bytes.length < DETECT_BYTES
+    ? firstInvalidUtf8(bytes, complete)
+    : firstInvalidUtf8(bytes.subarray(0, DETECT_BYTES), false)
+  return invalid < 0 ? "utf-8" : "windows-1252"
+}
+
+/**
+ * Picks an encoding: the one a byte-order mark names, else UTF-16 if every
+ * other one of the first bytes is mostly NUL, else UTF-8 or windows-1252
+ * by the {@link DETECT_BYTES} bytes from the first non-ASCII one on (both
+ * read ASCII the same, so it says nothing about which one it is, and all
+ * of it is passed over). `complete` says `bytes` is the whole input. The
+ * choice is the one {@link TextInput} makes, for the part of the input
+ * given: it needs {@link DETECT_BYTES} bytes after the first non-ASCII one
+ * to be sure.
+ */
+export const detectEncoding = (bytes: Uint8Array, complete: boolean): string =>
+  bomEncoding(bytes) ?? utf16Encoding(bytes) ?? utf8Or1252(bytes.subarray(firstNonAscii(bytes)), complete)
 
 /**
  * How the encoding is chosen. A byte-order mark always wins (it is
  * dropped, and its encoding is used). Without one:
  * - `"bom-only"`: `encoding`;
- * - `"bom-utf16-utf8-1252"`: detected from the first {@link DETECT_BYTES}
- *   bytes (or the whole input, if shorter) by {@link detectEncoding}.
+ * - `"bom-utf16-utf8-1252"`: detected, as {@link detectEncoding} says.
  */
 export type Detect =
   | { readonly detect: "bom-only"; readonly encoding: string }
@@ -126,12 +160,25 @@ type Check<E> =
   | { readonly _tag: "Platform"; readonly invalid: (offset: number | undefined) => E }
 
 /**
- * Where a {@link TextInput} is: holding the first bytes back until the
- * encoding is decided, or decoding with the chosen encoding.
+ * Where a {@link TextInput} is:
+ * - `Starting`: holding the first bytes back, for a byte-order mark and UTF-16;
+ * - `Ascii`: neither, and only ASCII so far, handed on as it comes: UTF-8
+ *   or windows-1252 is still open;
+ * - `Choosing`: holding back the bytes from the first non-ASCII one on,
+ *   until there are enough to choose between the two;
+ * - `Decoding`: decoding with the chosen encoding.
  */
 type Phase<E> =
-  | { readonly _tag: "Detecting"; readonly head: Array<Uint8Array>; bytes: number }
+  | Held<"Starting">
+  | { readonly _tag: "Ascii" }
+  | Held<"Choosing">
   | Decoding<E>
+
+interface Held<Tag extends string> {
+  readonly _tag: Tag
+  readonly parts: Array<Uint8Array>
+  bytes: number
+}
 
 interface Decoding<E> {
   readonly _tag: "Decoding"
@@ -141,23 +188,39 @@ interface Decoding<E> {
 
 const NOTHING: Result.Result<string, never> = Result.succeed("")
 
+/** Reads ASCII: its text is as long as the bytes only if they are all ASCII. */
+const asciiDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+/** The text of `bytes` if they are all ASCII. */
+const asciiText = (bytes: Uint8Array): string | undefined => {
+  try {
+    // valid UTF-8 has fewer UTF-16 units than bytes as soon as one byte isn't ASCII
+    const text = asciiDecoder.decode(bytes)
+    return text.length === bytes.length ? text : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
- * Feeds bytes in, gets text out, incrementally. The first bytes are held
- * back until the encoding is decided: {@link DETECT_BYTES} of them (or the
- * whole input, if shorter) when detecting, else 3, the longest byte-order
- * mark. A leading UTF-8 mark is dropped here, not by `TextDecoder`: when
- * a UTF-8 decoder's first call ends inside a character, some decoders
- * also drop a U+FEFF right after it, so the text would depend on how the
- * input is split. UTF-16 decoders drop their own mark.
+ * Feeds bytes in, gets text out, incrementally. Bytes are held back only
+ * while they are needed to choose the encoding: the first 3, the longest
+ * byte-order mark, or {@link UTF16_BYTES} when detecting; then, when
+ * detecting, {@link DETECT_BYTES} from the first non-ASCII byte on (or
+ * what there is, if the input ends before). The choice depends on the
+ * bytes only, never on how they are split. A leading UTF-8 mark is dropped
+ * here, not by `TextDecoder`: when a UTF-8 decoder's first call ends
+ * inside a character, some decoders also drop a U+FEFF right after it, so
+ * the text would depend on how the input is split. UTF-16 decoders drop
+ * their own mark.
  */
 export class TextInput<E = never> {
-  private phase: Phase<E> = { _tag: "Detecting", head: [], bytes: 0 }
+  private phase: Phase<E> = { _tag: "Starting", parts: [], bytes: 0 }
   private readonly detect: Detect
   private readonly onInvalid: OnInvalid<E>
-  private readonly hold: number
-  /** Bytes decoded so far (after the held ones are released). */
+  /** Bytes decoded so far, a dropped byte-order mark included. */
   private consumed = 0
-  /** The last (at most 3) of those bytes, a byte-order mark left out: where a UTF-8 sequence cut at a chunk's end starts. */
+  /** The last (at most 3) bytes given to the chosen decoder, a byte-order mark left out: where a UTF-8 sequence cut at a chunk's end starts. */
   private tail: Uint8Array = new Uint8Array(0)
 
   constructor(options: Detect & OnInvalid<E>) {
@@ -165,76 +228,82 @@ export class TextInput<E = never> {
       ? { detect: "bom-only", encoding: options.encoding }
       : { detect: "bom-utf16-utf8-1252" }
     this.onInvalid = options.fatal ? { fatal: true, invalid: options.invalid } : { fatal: false }
-    this.hold = this.detect.detect === "bom-utf16-utf8-1252" ? DETECT_BYTES : 3
   }
 
   /** Decodes a chunk: the text available so far, or the error for invalid bytes. */
   push(bytes: Uint8Array): Result.Result<string, E> {
-    const phase = this.phase
-    switch (phase._tag) {
-      case "Detecting": {
-        phase.head.push(bytes)
-        phase.bytes += bytes.length
-        if (phase.bytes < this.hold) return NOTHING
-        const head = concat(phase.head, phase.bytes)
-        const decoding = this.begin(head, false)
-        // `consumed` is the length of the mark `begin` dropped (0 without one)
-        return this.decode(decoding, this.consumed === 0 ? head : head.subarray(this.consumed), false)
-      }
-      case "Decoding":
-        return this.decode(phase, bytes, false)
-      default:
-        return absurd(phase)
-    }
+    return this.step(bytes, false)
   }
 
   /** Flushes at the end of the input: an incomplete trailing sequence is U+FFFD, or the error. */
   end(): Result.Result<string, E> {
+    return this.step(new Uint8Array(0), true)
+  }
+
+  private step(bytes: Uint8Array, last: boolean): Result.Result<string, E> {
     const phase = this.phase
     switch (phase._tag) {
-      case "Detecting": {
-        const head = concat(phase.head, phase.bytes)
-        const decoding = this.begin(head, true)
-        // `consumed` is the length of the mark `begin` dropped (0 without one)
-        return this.decode(decoding, this.consumed === 0 ? head : head.subarray(this.consumed), true)
+      case "Starting": {
+        const head = hold(phase, bytes, this.detect.detect === "bom-only" ? 3 : UTF16_BYTES, last)
+        return head === undefined ? NOTHING : this.start(head, last)
+      }
+      case "Ascii":
+        return this.ascii(bytes, last)
+      case "Choosing": {
+        const held = hold(phase, bytes, DETECT_BYTES, last)
+        return held === undefined ? NOTHING : this.decode(this.begin(utf8Or1252(held, last)), held, last)
       }
       case "Decoding":
-        return this.decode(phase, new Uint8Array(0), true)
+        return this.decode(phase, bytes, last)
       default:
         return absurd(phase)
     }
   }
 
   /**
-   * Leaves detection: picks the decoder for the held-back bytes `head`
-   * (`complete` says it is the whole input). A UTF-8 byte-order mark is
-   * dropped here: its bytes count as decoded, so error offsets stay
-   * offsets into the input, and the caller decodes what follows it.
+   * Leaves the start of the input, held back as `head`. A UTF-8 byte-order
+   * mark is dropped here: its bytes count as decoded, so error offsets
+   * stay offsets into the input (and it can't start a sequence cut at a
+   * chunk's end).
    */
-  private begin(head: Uint8Array, complete: boolean): Decoding<E> {
-    const detect = this.detect
+  private start(head: Uint8Array, last: boolean): Result.Result<string, E> {
     const bom = bomEncoding(head)
-    const encoding = bom ?? (
-      detect.detect === "bom-only"
-        ? detect.encoding
-        // detect on exactly the first DETECT_BYTES, so the choice doesn't
-        // depend on how the input was chunked
-        : head.length > DETECT_BYTES
-        ? detectEncoding(head.subarray(0, DETECT_BYTES), false)
-        : detectEncoding(head, complete)
-    )
+    if (bom === "utf-8") {
+      this.consumed = 3
+      return this.decode(this.begin(bom), head.subarray(3), last)
+    }
+    const encoding = bom ?? (this.detect.detect === "bom-only" ? this.detect.encoding : utf16Encoding(head))
+    if (encoding !== undefined) return this.decode(this.begin(encoding), head, last)
+    this.phase = { _tag: "Ascii" }
+    return this.ascii(head, last)
+  }
+
+  /** Hands ASCII on; from the first other byte on, holds the bytes back or, if there are enough, chooses the encoding. */
+  private ascii(bytes: Uint8Array, last: boolean): Result.Result<string, E> {
+    const all = asciiText(bytes)
+    if (all !== undefined) {
+      this.consumed += bytes.length
+      return Result.succeed(all)
+    }
+    const at = firstNonAscii(bytes)
+    const before = asciiDecoder.decode(bytes.subarray(0, at))
+    this.consumed += at
+    this.phase = { _tag: "Choosing", parts: [], bytes: 0 }
+    return Result.map(this.step(bytes.subarray(at), last), (text) => before + text)
+  }
+
+  /** Starts decoding with `encoding`. */
+  private begin(encoding: string): Decoding<E> {
     const onInvalid = this.onInvalid
     const check: Check<E> = !onInvalid.fatal
       ? { _tag: "None" }
       : { _tag: encoding === "utf-8" ? "Utf8" : "Platform", invalid: onInvalid.invalid }
-    // UTF-8 keeps every U+FEFF (ignoreBOM: true) and its mark is dropped
-    // below; other decoders drop a leading mark of their own encoding
+    // UTF-8 keeps every U+FEFF (ignoreBOM: true), as `start` drops its mark;
+    // other decoders drop a leading mark of their own encoding
     const utf8 = encoding === "utf-8"
     const decoder = new TextDecoder(encoding, { fatal: check._tag !== "None", ignoreBOM: utf8 })
     const phase: Decoding<E> = { _tag: "Decoding", decoder, check }
     this.phase = phase
-    // the mark counts as read (it can't start a sequence cut at a chunk's end)
-    if (bom === "utf-8") this.consumed = 3
     return phase
   }
 
@@ -304,6 +373,13 @@ export class TextInput<E = never> {
 const decodeAll = (decoder: TextDecoder, bytes: Uint8Array, last: boolean): string => {
   const text = bytes.length === 0 ? "" : decoder.decode(bytes, { stream: true })
   return last ? text + decoder.decode() : text
+}
+
+/** Adds `bytes` to the held ones: all of them once there are `enough`, or at the end of the input. */
+const hold = (held: Held<string>, bytes: Uint8Array, enough: number, last: boolean): Uint8Array | undefined => {
+  held.parts.push(bytes)
+  held.bytes += bytes.length
+  return held.bytes < enough && !last ? undefined : concat(held.parts, held.bytes)
 }
 
 const concat = (parts: ReadonlyArray<Uint8Array>, total: number): Uint8Array => {

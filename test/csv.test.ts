@@ -400,7 +400,7 @@ describe("csv: encodings", () => {
     assert.deepStrictEqual(toAoa(await Effect.runPromise(Stream.runCollect(Workbook.rows(workbook, 0)))), [[1, 2]])
   })
 
-  it("encoding is decided on the first 64 KiB only: an invalid byte near 70 000 is U+FFFD, however chunked", async () => {
+  it("encoding is decided on the 64 KiB from the first non-ASCII byte: an invalid byte near 70 000 is U+FFFD, however chunked", async () => {
     const head = enc("a,é\n".repeat(14_000)) // 70 000 bytes of valid UTF-8
     const bytes = new Uint8Array([...head, 0xFF, ...enc(",x\n")])
     expect(bytes.length).toBeGreaterThan(70_000)
@@ -414,7 +414,7 @@ describe("csv: encodings", () => {
     const truncated = new Uint8Array([0x61, 0x2C, 0xE2, 0x82])
     assert.deepStrictEqual(await csvAoa(truncated, { encoding: "utf-8" }), [["a", "\uFFFD"]])
     assert.deepStrictEqual(await csvAoa(truncated), [["a", "\u00E2\u201A"]])
-    // past the 64 KiB detection window the decision is UTF-8 already
+    // more than 64 KiB after the first non-ASCII byte the decision is UTF-8 already
     const long = new Uint8Array([...enc("é".repeat(40_000) + ","), 0xE2, 0x82])
     const rows = await csvAoa(long)
     assert.strictEqual(rows[0]![1], "\uFFFD")
@@ -705,7 +705,7 @@ describe("csv: rows before an error", () => {
   // whole input as one Uint8Array.
   const sizes = [1, 2, 3, 5, 7, 64, 4096, 65_536, 65_537]
   // A given encoding decodes each chunk at once; a detected one waits for
-  // 64 KiB or the end. A given delimiter parses at once; a sniffed one
+  // 4096 bytes or the end. A given delimiter parses at once; a sniffed one
   // waits for more than 16 Ki characters or the end.
   const settings: Array<[string | undefined, Csv.Encoding | undefined]> = [
     [",", "utf-8"],

@@ -1,7 +1,7 @@
 import * as Result from "effect/Result"
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
-import { bomEncoding, DETECT_BYTES, detectEncoding, firstInvalidUtf8, TextInput } from "../src/internal/text.ts"
+import { bomEncoding, detectEncoding, firstInvalidUtf8, TextInput } from "../src/internal/text.ts"
 
 /** Whether a fatal `TextDecoder` accepts `bytes` (in stream mode unless `complete`). */
 const platformValid = (bytes: Uint8Array, complete: boolean): boolean => {
@@ -198,10 +198,14 @@ describe("text: TextInput", () => {
     expect(marked.push(bytes(0xBF, 0xC3, 0xA9))).toEqual(Result.succeed("é"))
   })
 
-  it("detection holds back exactly DETECT_BYTES bytes", () => {
-    const input = new TextInput({ detect: "bom-utf16-utf8-1252", fatal: false })
-    expect(input.push(new Uint8Array(DETECT_BYTES - 1).fill(0x61))).toEqual(Result.succeed(""))
-    expect(Result.merge(input.push(bytes(0x62))).length).toBe(DETECT_BYTES)
+  it("detection: an invalid byte after the bytes looked at has its offset in the input, the ASCII before them counted", () => {
+    for (const before of [0, 5000, 70_000]) {
+      const auto = new TextInput<number | undefined>({ detect: "bom-utf16-utf8-1252", fatal: true, invalid: (offset) => offset })
+      const input = new Uint8Array(before + 2 + 70_000 + 1).fill(0x61)
+      input.set([0xC3, 0xA9], before)
+      input[input.length - 1] = 0xE9
+      expect(run(auto, split(input, [Math.min(before, 4999), before + 1, before + 66_000]))).toEqual({ invalid: before + 70_002 })
+    }
   })
 
   it("a U+FEFF after the first character is text, and only a leading byte-order mark is dropped, however the first bytes are split", () => {
