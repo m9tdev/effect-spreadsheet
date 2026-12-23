@@ -5,7 +5,8 @@
  * is linear in the part's bytes and the memory in the spans and merges.
  *
  * The part is read through the rows reader's rules table (`sheetRules`),
- * so the layout elements are those outside the sheet data, and a nesting
+ * so the layout elements are those outside the sheet data (a `<col>` only
+ * inside a `<cols>`), and a nesting
  * the rows reader rejects (a `<row>` inside a row, a `<sheetData>` inside
  * the sheet data) is MalformedFile here too.
  *
