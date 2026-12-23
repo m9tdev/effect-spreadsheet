@@ -92,7 +92,7 @@ const specialResult = (kind: number, value = 0) => [kind, 0, value, 0, 0, 0, 0xF
 const formulaRaw = (r: number, c: number, result: ReadonlyArray<number>) =>
   X.record(0x0006, [...X.u16(r), ...X.u16(c), ...X.u16(0), ...result, ...X.u16(0), ...X.u32(0), ...X.u16(3), 0x1E, 1, 0])
 const chars = (s: string) => Array.from(s, (c) => c.charCodeAt(0))
-const wideChars = (s: string) => Array.from(s, (c) => c.charCodeAt(0)).flatMap(X.u16)
+const wideChars = (s: string) => Array.from({ length: s.length }, (_, k) => s.charCodeAt(k)).flatMap(X.u16)
 
 describe("xls sheet: formula string results", () => {
   it("a STRING after the formula's SHRFMLA, ARRAY or TABLE record is its result", async () => {
@@ -188,6 +188,14 @@ describe("xls sheet: formula string results", () => {
     const cut = new Uint8Array([0x3C, 0x00, 0xFF, 0x00, 0x00, 0x62, 0x63])
     expect(await errorOf(one([X.formula(0, 0, 0, { kind: 0 }), X.record(STRING, [...X.u16(3), 0, ...chars("a")]), cut])))
       .toMatchObject({ _tag: "MalformedFile", reason: "record 0x3c runs past the end of the stream" })
+  })
+
+  it("a STRING's surrogate pair split by a CONTINUE is the one character; a lead before 8-bit characters is U+FFFD", async () => {
+    const split = [X.record(STRING, [...X.u16(4), 1, ...wideChars("a\uD83D")]), X.record(CONTINUE, [1, ...wideChars("\uDE00b")])]
+    const lone = [X.record(STRING, [...X.u16(3), 1, ...wideChars("a\uD83D")]), X.record(CONTINUE, [0, ...chars("b")])]
+    for (const [records, text] of [[split, "a\u{1F600}b"], [lone, "a\uFFFDb"]] as const) {
+      expect(await cellsOf([X.formula(0, 0, 0, { kind: 0 }), ...records])).toEqual([[0, 0, "Text", text]])
+    }
   })
 
   it("a STRING's characters don't continue past the end of its sheet's substream", async () => {

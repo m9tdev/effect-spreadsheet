@@ -652,6 +652,19 @@ describe("xls globals: shared strings", () => {
   })
 })
 
+describe("xls globals: 16-bit text", () => {
+  it("a shared string's surrogate pair split by a CONTINUE is the one character", async () => {
+    const data = [...X.u32(1), ...X.u32(1), ...X.xlString("a\u{1F600}b")]
+    // SST header 8 bytes, string header 3, "a" and the lead 4: the CONTINUE starts with the trail
+    const cut = 8 + 3 + 4
+    const wb = await read({
+      globals: [X.record(0x00FC, data.slice(0, cut)), X.record(CONTINUE, [0x01, ...data.slice(cut)])],
+      sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, 0)] }]
+    })
+    expect(await texts(wb)).toEqual(["a\u{1F600}b"])
+  })
+})
+
 describe("xls globals: VB module BOUNDSHEETs", () => {
   const module = (k: number) => ({ name: `Module${k}`, dt: 6, kind: 0x0006, records: [] })
   const sheet = (k: number) => ({ name: `Sheet${k}`, records: [] })

@@ -411,6 +411,44 @@ describe("biff record cursor", () => {
       .toEqual({ _tag: "Truncated" })
   })
 
+  /** UTF-16LE bytes of code units. */
+  const units = (...us: ReadonlyArray<number>) => us.flatMap((u) => [u & 0xFF, u >> 8])
+  const A = 0x61
+  const B = 0x62
+  const LEAD = 0xD83D // U+1F600 is D83D DE00, U+1F601 D83D DE01
+  const TRAIL = 0xDE00
+  const read = (parts: ReadonlyArray<ReadonlyArray<number>>) => textOf(readRichString(cursorOf(parts.map((p) => new Uint8Array(p))), 100))
+
+  it("a surrogate pair split between two segments of 16-bit characters is the one character", () => {
+    expect(read([[3, 0, 1, ...units(A, LEAD)], [1, ...units(TRAIL)]])).toBe("a\u{1F600}")
+    // an empty CONTINUE, or one holding only an option byte, between the halves changes nothing
+    expect(read([[3, 0, 1, ...units(A, LEAD)], [], [1, ...units(TRAIL)]])).toBe("a\u{1F600}")
+    expect(read([[4, 0, 1, ...units(A, LEAD)], [0], [1, ...units(TRAIL, B)]])).toBe("a\u{1F600}b")
+    // 8-bit first; then a segment holding only a lead, and pairs split at two boundaries in a row
+    expect(read([[5, 0, 0, A], [1, ...units(LEAD)], [1, ...units(TRAIL, LEAD)], [1, ...units(0xDE01)]])).toBe("a\u{1F600}\u{1F601}")
+    // checked without decoding, the same bytes are consumed
+    const segments = [[3, 0, 1, ...units(A, LEAD)], [1, ...units(TRAIL)]].map((p) => new Uint8Array(p))
+    const decoded = readRichString(cursorOf(segments), 100)
+    const passed = readRichString(cursorOf(segments), 100, false)
+    expect([decoded._tag === "Ok" && decoded.end, passed]).toEqual([10, { _tag: "Ok", value: "", end: 10 }])
+  })
+
+  it("a surrogate without its other half is U+FFFD, wherever a boundary falls", () => {
+    // a lead that ends the string; the next string starts the next segment
+    const r = cursorOf([new Uint8Array([2, 0, 1, ...units(A, LEAD)]), new Uint8Array([1, 0, 0, 0x78])])
+    expect([textOf(readRichString(r, 100)), textOf(readRichString(r, 100))]).toEqual(["a\uFFFD", "x"])
+    // a lead before 8-bit characters, even two that read as a trail's bytes
+    expect(read([[3, 0, 1, ...units(A, LEAD)], [0, B]])).toBe("a\uFFFDb")
+    expect(read([[4, 0, 1, ...units(A, LEAD)], [0, 0x00, 0xDE]])).toBe("a\uFFFD\u0000\u00DE")
+    // a lead before a unit that isn't a trail: another character, or another lead (then paired)
+    expect(read([[3, 0, 1, ...units(A, LEAD)], [1, ...units(B)]])).toBe("a\uFFFDb")
+    expect(read([[3, 0, 1, ...units(LEAD)], [1, ...units(LEAD, TRAIL)]])).toBe("\uFFFD\u{1F600}")
+    // a trail at a segment's start with no lead before it
+    expect(read([[2, 0, 1, ...units(A)], [1, ...units(TRAIL)]])).toBe("a\uFFFD")
+    // a lead and a trail in the wrong order
+    expect(read([[2, 0, 1, ...units(TRAIL)], [1, ...units(LEAD)]])).toBe("\uFFFD\uFFFD")
+  })
+
   it("8-bit characters are code units: 0x80-0x9F are C1 controls, not windows-1252", () => {
     const r = cursorOf([new Uint8Array([3, 0, 0, 0x80, 0x93, 0x9F])])
     expect(textOf(readRichString(r, 100))).toBe("\u0080\u0093\u009F")

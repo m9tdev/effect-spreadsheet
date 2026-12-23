@@ -5,7 +5,9 @@
  * Numbers may cross a segment boundary. Character data may too, but each
  * `CONTINUE` that continues a string starts with a fresh option byte saying
  * whether the rest of the characters are 8-bit or 16-bit (MS-XLS 2.5.293
- * XLUnicodeRichExtendedString, 2.1.4 records over 8224 bytes).
+ * XLUnicodeRichExtendedString, 2.1.4 records over 8224 bytes). A
+ * boundary may fall between the two halves of a surrogate pair; they are
+ * joined into the one character.
  *
  * Fixed fields are read after one check that enough bytes are left
  * (`has`), then without a check per field; character data checks its own
@@ -184,6 +186,9 @@ export class RecordCursor {
    * at each segment boundary inside the string, a new option byte gives
    * the width of the rest. `Truncated` if the segments end first, or end
    * a segment in the middle of a 16-bit character; `end` is `consumed()`.
+   * A surrogate pair split between two segments of 16-bit characters is
+   * the one character; a surrogate without its other half (at the end of
+   * the string, before 8-bit characters or another unit) is U+FFFD.
    * With `decode` false, the characters are checked and passed over, and
    * the text is "".
    */
@@ -191,6 +196,8 @@ export class RecordCursor {
     let wide = highByte
     let left = count
     const parts: Array<string> = []
+    /** A lead surrogate that ended the last segment's 16-bit characters, held for its trail (0 for none). */
+    let lead = 0
     // progress: each iteration consumes at least one character, or
     // boundary option bytes followed by at least one character, or fails
     while (left > 0) {
@@ -208,7 +215,31 @@ export class RecordCursor {
       if (fit === 0) return TRUNCATED // half a 16-bit character at the end of a segment
       const take = Math.min(left, fit)
       if (decode) {
-        const slice = this.bytes.subarray(this.at, this.at + take * width)
+        let from = this.at
+        let to = this.at + take * width
+        if (lead !== 0) {
+          // a pair split by a CONTINUE: its trail starts this segment's
+          // 16-bit characters; anything else leaves the lead alone, U+FFFD
+          // as the decoder reads a lone surrogate
+          const unit = wide ? this.u16At(from) : 0
+          if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            parts.push(String.fromCharCode(lead, unit))
+            from += 2
+          } else {
+            parts.push("\uFFFD")
+          }
+          lead = 0
+        }
+        if (wide && take < left) {
+          // characters go on in the next segment: a lead surrogate at this
+          // one's end waits for its trail there
+          const last = this.u16At(to - 2)
+          if (last >= 0xD800 && last <= 0xDBFF) {
+            lead = last
+            to -= 2
+          }
+        }
+        const slice = this.bytes.subarray(from, to)
         parts.push(wide ? utf16.decode(slice) : compressed(slice))
       }
       this.at += take * width
