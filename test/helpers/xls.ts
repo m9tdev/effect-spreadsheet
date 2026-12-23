@@ -14,7 +14,9 @@ export const f64 = (n: number) => {
 export const record = (type: number, data: ReadonlyArray<number>): Uint8Array => new Uint8Array([...u16(type), ...u16(data.length), ...data])
 
 const wide = (s: string) => [...s].some((c) => c.charCodeAt(0) > 0xFF) || s.length !== [...s].length
-const chars = (s: string, w: boolean) => (w ? Array.from(s, (_, k) => s.charCodeAt(k)).flatMap((c) => u16(c)) : Array.from(s, (_, k) => s.charCodeAt(k) & 0xFF))
+/** The UTF-16 code units of `s` (a character outside the basic plane is two), as counts give them. */
+const units = (s: string) => Array.from({ length: s.length }, (_, k) => s.charCodeAt(k))
+const chars = (s: string, w: boolean) => (w ? units(s).flatMap((c) => u16(c)) : units(s).map((c) => c & 0xFF))
 
 /** BIFF8 XLUnicodeString: u16 count, flags, characters (16-bit when needed). */
 export const xlString = (s: string) => {
