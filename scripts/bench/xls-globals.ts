@@ -4,7 +4,8 @@
  * `Xls.read`. Not a test: the numbers depend on the machine and its load.
  * Run: node scripts/bench/xls-globals.ts <case> [megabytes], where case is
  * `xf` (XF records), `format` (FORMAT records), `sst` (one SST of short
- * strings over CONTINUEs), `names` (NAME records) or `continue` (empty
+ * strings over CONTINUEs), `sst-wide` (the same with 16-bit characters,
+ * CJK), `names` (NAME records) or `continue` (empty
  * CONTINUEs after an SST) or `xf-formats` (4 096 FORMATs with 8 000-character
  * codes and one XF per id, so every code is classified; megabytes is
  * ignored). Limits that would stop the flood are lifted.
@@ -57,20 +58,28 @@ w.record(0x0809, (r) => {
 })
 const name = (k: number) => `N${k.toString(36).padStart(7, "0")}`
 let count = 0
-if (kind === "sst") {
-  // strings of 12 characters: 15 bytes each, 500 per 7 500-byte segment
-  const strings = Math.floor(target / 15)
+if (kind === "sst" || kind === "sst-wide") {
+  // strings of 12 characters: 15 bytes each, 500 per 7 500-byte segment;
+  // 16-bit: 27 bytes each, 300 per 8 100-byte segment, each character
+  // moved into the CJK block
+  const wide = kind === "sst-wide"
+  const size = wide ? 27 : 15
+  const perSegment = wide ? 300 : 500
+  const strings = Math.floor(target / size)
   w.record(0x00FC, (r) => {
     r.u32(strings)
     r.u32(strings)
   })
-  for (let k = 0; k < strings; k += 500) {
+  for (let k = 0; k < strings; k += perSegment) {
     w.record(0x003C, (r) => {
-      for (let j = k; j < Math.min(strings, k + 500); j++) {
+      for (let j = k; j < Math.min(strings, k + perSegment); j++) {
         const s = `S${j.toString(36).padStart(11, "0")}`
         r.u16(s.length)
-        r.u8(0)
-        for (let c = 0; c < s.length; c++) r.u8(s.charCodeAt(c))
+        r.u8(wide ? 1 : 0)
+        for (let c = 0; c < s.length; c++) {
+          if (wide) r.u16(0x4E00 + s.charCodeAt(c))
+          else r.u8(s.charCodeAt(c))
+        }
       }
     })
   }
