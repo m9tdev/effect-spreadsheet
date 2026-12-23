@@ -144,20 +144,49 @@ describe("an inflate error after a parse error", () => {
     globalThis.DecompressionStream = Counting as unknown as typeof DecompressionStream
     try {
       const inflater = inflateRawWeb(compressed)
+      // the pump may take one more chunk (at most 64 KiB) before it sees the cap
+      const upper = HOLD_BYTES + 64 * 1024
       let handed = 0
       let most = 0
+      // how long the reader may wait in all for the decompressor, which runs on
+      // other threads: generous, as only a missing or too small cap uses it up
+      const budgetEnd = performance.now() + 20_000
+      /**
+       * Lets the decompressor run ahead of the reader until the cap stops it:
+       * it holds HOLD_BYTES and has taken nothing more for 20 ticks and 250 ms.
+       * Stops early once it is past the upper bound, or has taken everything,
+       * or the time budget is used up. So how far it gets depends on the cap,
+       * not on how busy the machine is.
+       */
+      const runAhead = async () => {
+        let last = -1
+        let still = 0
+        let since = performance.now()
+        // progress: each pass waits a tick; the time budget bounds the passes
+        while (performance.now() < budgetEnd && taken < total) {
+          const ahead = taken - handed
+          most = Math.max(most, ahead)
+          if (ahead > upper) return
+          if (ahead !== last) {
+            last = ahead
+            still = 0
+            since = performance.now()
+          } else if (ahead >= HOLD_BYTES && ++still >= 20 && performance.now() - since >= 250) return
+          await tick()
+        }
+      }
       // progress: each next() returns a chunk or the end; the output is finite
       for (let reads = 0;; reads++) {
         const chunk = await inflater.next()
         if (chunk === undefined) break
         handed += chunk.length
         // give the decompressor time to run ahead, now and then
-        if (reads % 512 === 0) for (let i = 0; i < 20; i++) await tick()
+        if (reads % 512 === 0) await runAhead()
         most = Math.max(most, taken - handed)
       }
       expect(handed).toBe(total)
-      // the pump may take one more chunk (at most 64 KiB) before it sees the cap
-      expect(most).toBeLessThanOrEqual(HOLD_BYTES + 64 * 1024)
+      expect(most).toBeLessThanOrEqual(upper)
+      // the reader waited long enough for the decompressor to reach the cap
       expect(most).toBeGreaterThan(HOLD_BYTES / 2)
     } finally {
       globalThis.DecompressionStream = Real
