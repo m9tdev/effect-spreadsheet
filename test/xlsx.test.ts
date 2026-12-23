@@ -587,6 +587,18 @@ describe("xlsx: where the workbook, shared-strings and styles elements are read"
     expect(await errorOf(book(`<row><c t="s"><v>1</v></c></row>`))).toMatchObject({ _tag: "MalformedFile", part: "xl/worksheets/sheet1.xml" })
   })
 
+  it("not in an extension list below the top level: one in a style adds no styles or formats", async () => {
+    const hostile = extLst(`<z:numFmts><z:numFmt numFmtId="200" formatCode="yyyy"/></z:numFmts><z:cellXfs><z:xf numFmtId="14"/></z:cellXfs>`)
+    const { sheets } = await readOk({
+      numFmts: { 200: "0.0" },
+      xfs: [],
+      stylesExtra: `<cellXfs><xf numFmtId="0">${hostile}</xf><xf numFmtId="200"/></cellXfs>`,
+      sheets: [{ name: "A", data: `<row><c s="1"><v>1</v></c><c s="2"><v>1</v></c></row>` }]
+    })
+    // style 1 is the second <xf>, with the workbook's own code; style 2 is past the styles
+    expect(sheets[0]![0]!.cells.map((c) => [c._tag, c.numFmt])).toEqual([["Number", "0.0"], ["Number", undefined]])
+  })
+
   it("only inside their lists: a <sheet>, <numFmt> or <xf> elsewhere is ignored", async () => {
     const { wb, sheets } = await readOk({
       sheets: [{ name: "A", data: cells }, { name: "B" }],
@@ -918,6 +930,21 @@ describe("xlsx: sheet details", () => {
     })
     const read = await readExit(bytes)
     expect(Exit.isSuccess(read) && values(read.value.sheets[0]!)).toEqual([[0, false, [[0, "Number", 1]]], [1, false, [[0, "Text", "x"]]]])
+  })
+
+  it("an extension list below the top level is skipped, for rows and layout: in a conditional format's rule", async () => {
+    const bytes = await xlsx({
+      sheets: [{
+        name: "S",
+        raw: `<worksheet xmlns="x"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><conditionalFormatting sqref="A1"><cfRule type="dataBar" priority="1">` +
+          `<extLst><ext uri="{0}" xmlns:z="z"><z:dimension ref="A1:Z9"/><z:col min="5" max="5" hidden="1"/><z:mergeCell ref="E5:F6"/>` +
+          `<z:sheetData><z:row r="3"><z:c r="A3"><z:v>3</z:v></z:c></z:row></z:sheetData></ext></extLst></cfRule></conditionalFormatting></worksheet>`
+      }]
+    })
+    const exit = await details(bytes)
+    expect(Exit.isSuccess(exit) && exit.value).toEqual({ hiddenColumns: [], merges: [] })
+    const read = await readExit(bytes)
+    expect(Exit.isSuccess(read) && values(read.value.sheets[0]!)).toEqual([[0, false, [[0, "Number", 1]]]])
   })
 
   it("a cell's content is skipped, as for rows, whatever its element names", async () => {
