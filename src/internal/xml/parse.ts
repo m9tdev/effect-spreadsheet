@@ -47,10 +47,11 @@ export const xmlText = (part: string | undefined): TextInput<MalformedFile> => x
 /**
  * The push decoder of an XML part: its bytes go through the text decoder,
  * then the tokenizer, which calls `handler` and hands its work to `meter`.
- * A step's error is the first one in the part: on invalid bytes, the text
- * before them is tokenized first, so what it completes is handled however
+ * A step's error is the first one in the part: on invalid UTF-8, the text
+ * before it is tokenized first, so what it completes is handled however
  * the bytes are split, and an error the tokenizer or the handler finds in
- * it comes before the encoding error.
+ * it comes before the encoding error. (In a UTF-16 part the text before
+ * the invalid bytes in their piece is not tokenized: see `OnInvalid`.)
  */
 export const xmlDecoder = (
   handler: XmlHandler,
@@ -72,6 +73,10 @@ export const xmlDecoder = (
       return stopped(
         Result.isSuccess(rest)
           ? (tokenizer.feed(rest.success) ?? tokenizer.end())
+          // as in feed; no result depends on it: `end` pushes no bytes, so
+          // `before` is "" here unless the part is under 3 bytes (all still
+          // held back), and then it is one character at most, which can
+          // neither complete an element nor fail the tokenizer before its end
           : (tokenizer.feed(rest.failure.before) ?? rest.failure.error)
       )
     }
