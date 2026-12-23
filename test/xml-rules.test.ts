@@ -318,6 +318,8 @@ describe("xml path rules: mc:AlternateContent", () => {
       [ac(choice("u", i(1)), choice("w", i(2)), fallback(i(3))), "3"],
       // every namespace it names has to be known
       [ac(choice(" p  q ", i(1)), fallback(i(2))), "1"],
+      // (a tab written as a reference stays a tab, and separates them too)
+      [ac(choice("p&#9;q", i(1)), fallback(i(2))), "1"],
       [ac(choice("p u", i(1)), fallback(i(2))), "2"],
       [ac(choice("u p", i(1)), fallback(i(2))), "2"],
       // a prefix that isn't bound is not known, whatever it is called
@@ -384,6 +386,10 @@ describe("xml path rules: mc:AlternateContent", () => {
     })
     const skipped = `<r><s xmlns:n="${X14}"><i n="0"/></s>${other}</r>`
     expect(run(skipped, ["//i", "//s"], { rule })).toEqual({ log: ["2"], error: undefined })
+    // on an element on a skip path
+    expect(run(skipped, ["//i"], { rule, skip: ["//s"] })).toEqual({ log: ["2"], error: undefined })
+    // on an element skipped inside an opaque one
+    expect(run(`<r><o><x xmlns:n="${X14}"/></o>${other}</r>`, ["//i", "//o/i"], { rule, opaque: ["//o"] })).toEqual({ log: ["2"], error: undefined })
   })
 
   it("a forbidden element in a branch that isn't read is not an error; in the one read it is", () => {
