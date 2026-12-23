@@ -76,7 +76,7 @@ those bytes while the workbook is in use; pass a copy if the buffer is reused.
 
 ## CSV behaviour
 
-- Encoding: a BOM (UTF-8, UTF-16LE/BE) always wins, even over a forced `encoding`, and is dropped; otherwise `"auto"` looks for UTF-16 by its NUL pattern in the first 4 KiB, else chooses at the first non-ASCII byte, wherever it is: UTF-8 if the 64 KiB from there are valid UTF-8, else windows-1252. An invalid byte after those 64 KiB is read as U+FFFD. `encoding` forces any `TextDecoder` label for input without a BOM.
+- Encoding: a BOM (UTF-8, UTF-16LE/BE) always wins, even over a forced `encoding`, and is dropped; otherwise `"auto"` looks for UTF-16 by its NUL pattern in the first 4 KiB, else chooses at the first non-ASCII byte, wherever it is: UTF-8 if the 64 KiB from there are valid UTF-8, else windows-1252. An invalid byte after those 64 KiB is read as U+FFFD. Until those 64 KiB (or the end of the input) are read, their rows are held back, so a stream that fails there gives only the rows before them. `encoding` forces any `TextDecoder` label for input without a BOM.
 - Delimiter: `delimiter` option, else an Excel `sep=X` first line, else sniffed among `,` `\t` `;` `|` (a count consistent across lines wins, then frequency).
 - RFC 4180 quoting; LF / CRLF / CR line breaks; ragged rows; blank lines are empty rows; empty fields produce no cell.
 - Lenient by default: text after a closing quote is appended (`"ab"c` → `abc`), an unterminated quote runs to end of input. `strict: true` makes both `MalformedFile`.

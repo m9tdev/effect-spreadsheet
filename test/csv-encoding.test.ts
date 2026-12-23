@@ -210,6 +210,12 @@ describe("csv: UTF-8 or windows-1252", () => {
       expect(await format(cut), `${size} bytes`).toBe(name)
       expect((await csvAoa(cut))[0], `${size} bytes`).toEqual([`${first}\u00A0<html><body>`])
     }
+    // the 64 KiB start at the no-break space (byte 10), not at the start of the file: they reach the é at byte 65 541
+    const start = enc("\n".repeat(10) + "\u00A0<html><body>\n")
+    const later = joined(start, ascii(KIB_64 + 5 - start.length), new Uint8Array([0xE9]), ascii(1000))
+    expect(later[KIB_64 + 5]).toBe(0xE9)
+    expect(await format(later)).toBe("csv")
+    expect((await csvAoa(later))[10]).toEqual(["Â\u00A0<html><body>"])
     // too far for the reader to look at
     const long = joined(enc("\u00A0<html><body>\n"), ascii(KIB_64), windows1252)
     expect(await format(long)).toBe("html")
