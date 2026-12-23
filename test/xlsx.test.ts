@@ -569,6 +569,25 @@ describe("xlsx: where the workbook, shared-strings and styles elements are read"
     expect((Cell.value(row[3]!) as Date).toISOString()).toBe("2027-03-16T00:00:00.000Z")
   })
 
+  it("under a <workbook> root with any prefix, in the transitional or the strict namespace", async () => {
+    const transitional = { main: "http://schemas.openxmlformats.org/spreadsheetml/2006/main", rel: "http://schemas.openxmlformats.org/officeDocument/2006/relationships" }
+    const strict = { main: "http://purl.oclc.org/ooxml/spreadsheetml/main", rel: "http://purl.oclc.org/ooxml/officeDocument/relationships" }
+    for (const [ns, prefix] of [[transitional, "x:"], [strict, ""], [strict, "x:"]] as const) {
+      const xmlns = `xmlns${prefix === "" ? "" : ":x"}="${ns.main}"`
+      const rels = (id: string, kind: string, target: string) =>
+        enc(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="${id}" Type="${ns.rel}/${kind}" Target="${target}"/></Relationships>`)
+      const exit = await readExit(await buildZip([
+        { name: "_rels/.rels", data: rels("rId1", "officeDocument", "xl/workbook.xml") },
+        { name: "xl/workbook.xml", data: enc(`<${prefix}workbook ${xmlns} xmlns:r="${ns.rel}"><${prefix}sheets><${prefix}sheet name="S" sheetId="1" r:id="rId1"/></${prefix}sheets></${prefix}workbook>`) },
+        { name: "xl/_rels/workbook.xml.rels", data: rels("rId1", "worksheet", "worksheets/sheet1.xml") },
+        { name: "xl/worksheets/sheet1.xml", data: enc(sheetXml(`<row r="1"><c r="A1"><v>7</v></c></row>`)) }
+      ]))
+      if (Exit.isFailure(exit)) throw new Error(`${xmlns}: ${JSON.stringify(failureOf(exit))}`)
+      expect(exit.value.wb.sheets.map((s) => s.name), xmlns).toEqual(["S"])
+      expect(values(exit.value.sheets[0]!), xmlns).toEqual([[0, false, [[0, "Number", 7]]]])
+    }
+  })
+
   /** An extension list, as Excel writes it: elements of later versions or other applications, some named as those of the main schema. */
   const extLst = (s: string) => `<extLst><ext uri="{0}" xmlns:x15="x15" xmlns:z="z">${s}</ext></extLst>`
 
@@ -1215,6 +1234,32 @@ describe("xlsx: hostile and broken files", () => {
       const error = failureOf(await Effect.runPromise(Effect.exit(Stream.runCollect(Workbook.rows(wb2, name)))))
       expect(error, name).toMatchObject({ _tag: "MalformedFile", format: "xlsx" })
     }
+  })
+
+  it("a package whose main part isn't a workbook is MalformedFile, not a workbook without sheets", async () => {
+    const main = (path: string, xml: string) =>
+      buildZip([
+        { name: "_rels/.rels", data: enc(`<Relationships xmlns="x"><Relationship Id="r" Type="http://x/officeDocument" Target="${path}"/></Relationships>`) },
+        { name: path, data: enc(xml) }
+      ])
+    // a .docx
+    const docx = await main("word/document.xml", `<?xml version="1.0"?><w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>`)
+    expect(failureOf(await readExit(docx))).toMatchObject({
+      _tag: "MalformedFile",
+      format: "xlsx",
+      part: "word/document.xml",
+      reason: "not a workbook part: its root element is <document>"
+    })
+    // a sheet list, or a <workbook>, further down doesn't make it one
+    const sheets = `<sheets><sheet name="S" r:id="rId1"/></sheets>`
+    for (const inside of [sheets, `<workbook>${sheets}</workbook>`]) {
+      const error = failureOf(await readExit(await main("xl/workbook.xml", `<notebook xmlns:r="r">${inside}</notebook>`)))
+      expect(error, inside).toMatchObject({ _tag: "MalformedFile", format: "xlsx", reason: "not a workbook part: its root element is <notebook>" })
+    }
+    // the first error in the part counts: the root's before broken XML after it, broken XML in a workbook as before
+    expect(failureOf(await readExit(await main("xl/workbook.xml", `<notebook><a></notebook>`)))).toMatchObject({ _tag: "MalformedFile", format: "xlsx" })
+    expect(failureOf(await readExit(await main("xl/workbook.xml", `<workbook><sheets></workbook>`)))).toMatchObject({ _tag: "MalformedFile", format: "xml" })
+    expect(failureOf(await readExit(await main("xl/workbook.xml", `plain text`)))).toMatchObject({ _tag: "MalformedFile", format: "xml" })
   })
 
   describe("sheets sharing one worksheet part", () => {

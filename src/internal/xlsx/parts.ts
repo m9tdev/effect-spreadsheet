@@ -17,6 +17,7 @@ import { uniqueSheetNames } from "../sheetNames.ts"
 import type { DefinedNameEntry } from "../workbook.ts"
 import * as Attr from "../xml/attributes.ts"
 import { rulesHandler, type XmlRule } from "../xml/rules.ts"
+import type { XmlHandler } from "../xml/tokenizer.ts"
 import type { Archive, LocatedEntry } from "../zip/archive.ts"
 
 export const malformed = malformedIn("xlsx")
@@ -42,6 +43,10 @@ export interface WorkbookPart {
 /**
  * Reads the workbook part: sheets in order, defined names, the date system.
  * Sheet names are decoded, then made unique (`uniqueSheetNames`).
+ * A root element other than `<workbook>` (by its local name) is
+ * MalformedFile, at its start tag: the package's main part may be another
+ * kind of document, as in a .docx, which would read as a workbook without
+ * sheets.
  * A `<sheets>` inside `<sheets>`, or a `<definedName>` inside a defined
  * name, is MalformedFile: it would end the sheet list early, or replace the
  * open name. The elements are read wherever they sit (a `<sheet>` anywhere
@@ -60,7 +65,7 @@ export const readWorkbookPart = (
   let date1904 = false
   // the open defined name: its formula is its text, at its end tag
   let name: { name: string; scope: number | undefined; hidden: boolean } | undefined
-  const handler = rulesHandler({
+  const rules = rulesHandler({
     malformed: (reason) => malformed(reason, entry.name),
     forbid: {
       "//sheets//sheets": "<sheets> inside <sheets>",
@@ -108,6 +113,16 @@ export const readWorkbookPart = (
       }
     }
   })
+  // the rules can't match "any other root", so the first element is checked before them
+  let atRoot = true
+  const handler: XmlHandler = {
+    ...rules,
+    open: (element, attributes, request) => {
+      if (atRoot && element !== "workbook") return malformed(`not a workbook part: its root element is <${element}>`, entry.name)
+      atRoot = false
+      return rules.open(element, attributes, request)
+    }
+  }
   return Effect.map(parsePart(archive, entry, handler, limits), () => {
     const names = uniqueSheetNames(sheets.map((s) => s.name))
     return { sheets: sheets.map((s, k) => ({ ...s, name: names[k]! })), definedNames, date1904 }
