@@ -73,10 +73,10 @@ export const xmlDecoder = (
       return stopped(
         Result.isSuccess(rest)
           ? (tokenizer.feed(rest.success) ?? tokenizer.end())
-          // as in feed; no result depends on it: `end` pushes no bytes, so
-          // `before` is "" here unless the part is under 3 bytes (all still
-          // held back), and then it is one character at most, which can
-          // neither complete an element nor fail the tokenizer before its end
+          // as in feed: `end` pushes no bytes, so `before` is "" here unless
+          // the part is under 3 bytes (all still held back), and then it is
+          // one character at most. That can't complete an element, but it can
+          // still exceed maxStringLength when that is 0
           : (tokenizer.feed(rest.failure.before) ?? rest.failure.error)
       )
     }
