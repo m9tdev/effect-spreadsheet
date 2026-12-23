@@ -10,10 +10,12 @@
  *
  * Behaviour:
  * - Encoding: a BOM (UTF-8, UTF-16LE/BE) always wins, even over a
- *   requested `encoding`, and is dropped. Without one, `"auto"` looks
- *   at the first 64 KiB: UTF-16 if every other byte is NUL, else UTF-8 if
- *   they are valid UTF-8, else windows-1252. Any `TextDecoder` label can
- *   be forced with `encoding`.
+ *   requested `encoding`, and is dropped. Without one, `"auto"` means
+ *   UTF-16 if every other one of the first 4096 bytes is mostly NUL. Else
+ *   the first non-ASCII byte, wherever it is, decides: UTF-8 if the 64 KiB
+ *   from there on are valid UTF-8, else windows-1252. An invalid byte
+ *   after those 64 KiB is read as U+FFFD. Any `TextDecoder` label can be
+ *   forced with `encoding`.
  * - Delimiter: `delimiter`, else an Excel `sep=X` first line (consumed),
  *   else sniffed from the first 16 Ki characters among `,` `\t` `;` `|`.
  * - Quoting is RFC 4180 (`""` escapes, delimiters and line breaks inside
