@@ -24,6 +24,13 @@ export const malformed = malformedIn("xlsx")
 /** The largest number with at most nine digits: the bound on the integer attributes read here. */
 export const NINE_DIGITS = 999_999_999
 
+/**
+ * An extension list, anywhere: skipped in every part. It holds elements of
+ * later versions and other applications, and the rules match local names,
+ * so an `<x15:workbookPr>` in one would be read as the part's `<workbookPr>`.
+ */
+export const EXTENSIONS = "//extLst"
+
 export type SheetKind = "worksheet" | "chartsheet" | "dialogsheet" | "macrosheet" | "other"
 
 export interface WorkbookPart {
@@ -39,7 +46,7 @@ export interface WorkbookPart {
  * name, is MalformedFile: it would end the sheet list early, or replace the
  * open name. The elements are read wherever they sit (a `<sheet>` anywhere
  * inside a `<sheets>`), as wrappers such as `mc:AlternateContent` may hold
- * them.
+ * them, but not in an extension list (`EXTENSIONS`).
  */
 export const readWorkbookPart = (
   archive: Archive,
@@ -58,6 +65,7 @@ export const readWorkbookPart = (
       "//sheets//sheets": "<sheets> inside <sheets>",
       "//definedName//definedName": "<definedName> inside a <definedName>"
     },
+    skip: [EXTENSIONS],
     on: {
       "//workbookPr": {
         open: (attributes) => {
@@ -147,8 +155,9 @@ export class RichString {
 }
 
 /**
- * Reads the shared-string table: each `<si>`, wherever it sits. An `<si>`
- * inside an `<si>` is MalformedFile: it would replace the open item's text.
+ * Reads the shared-string table: each `<si>`, wherever it sits outside an
+ * extension list. An `<si>` inside an `<si>` is MalformedFile: it would
+ * replace the open item's text.
  */
 export const readSharedStrings = (
   archive: Archive,
@@ -160,6 +169,7 @@ export const readSharedStrings = (
   const handler = rulesHandler({
     malformed: (reason) => malformed(reason, entry.name),
     forbid: { "//si//si": "<si> inside an <si>" },
+    skip: [EXTENSIONS],
     on: {
       "//si": {
         open: () => {
@@ -181,7 +191,8 @@ export const readSharedStrings = (
 /**
  * Reads the number formats and the cell styles that use them (`<c s="...">`
  * is an index into `cellXfs`): each `<numFmt>` anywhere inside a
- * `<numFmts>`, each `<xf>` anywhere inside a `<cellXfs>`.
+ * `<numFmts>`, each `<xf>` anywhere inside a `<cellXfs>`, but not in an
+ * extension list.
  */
 export const readStyles = (
   archive: Archive,
@@ -196,6 +207,7 @@ export const readStyles = (
     const xfIds: Array<number> = []
     const handler = rulesHandler({
       malformed: (reason) => malformed(reason, entry.name),
+      skip: [EXTENSIONS],
       on: {
         // custom codes only from <numFmts>: <dxfs><dxf><numFmt> (conditional
         // formats) may reuse an id with another code
