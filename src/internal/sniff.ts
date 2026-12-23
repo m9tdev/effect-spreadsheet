@@ -6,7 +6,7 @@
  * @internal
  */
 import type { UnreadableFormat } from "../Workbook.ts"
-import { detectEncoding } from "./text.ts"
+import { DETECT_BYTES, detectEncoding } from "./text.ts"
 
 const TEXT_PREFIX_BYTES = 8 * 1024
 
@@ -84,10 +84,16 @@ const looksLikeMarkup = (text: string): boolean => {
   return !/[,;\t|]/.test(firstLine.replace(/<[^<>]*>/g, ""))
 }
 
-/** The decoded start of a text file, BOM and leading whitespace removed. */
+/**
+ * The decoded start of a text file, BOM and leading whitespace removed. The
+ * encoding is the one the CSV reader picks: that takes the bytes it looks
+ * at after the first non-ASCII one, if that one is in the prefix (else the
+ * prefix is ASCII, the same in both encodings it could be).
+ */
 const textPrefix = (bytes: Uint8Array): string => {
   const head = bytes.subarray(0, TEXT_PREFIX_BYTES)
-  const encoding = detectEncoding(head, head.length === bytes.length)
+  const sample = bytes.subarray(0, TEXT_PREFIX_BYTES + DETECT_BYTES)
+  const encoding = detectEncoding(sample, sample.length === bytes.length)
   return new TextDecoder(encoding).decode(head).replace(/^\uFEFF?\s*/, "")
 }
 

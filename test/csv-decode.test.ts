@@ -3,7 +3,6 @@ import { Stream } from "effect"
 import * as Result from "effect/Result"
 import { csvText } from "../src/internal/csv/decode.ts"
 import { type Decoding, parseEncoding } from "../src/internal/csv/options.ts"
-import { DETECT_BYTES } from "../src/internal/text.ts"
 import { InvalidOption } from "../src/SpreadsheetError.ts"
 import { chunksOf, csvUntilError, enc } from "./helpers/run.ts"
 
@@ -37,18 +36,18 @@ describe("csv: byte decoder", () => {
     expect(textOf(requested.end())).toBe("")
   })
 
-  it("auto detection waits for exactly DETECT_BYTES bytes, then decodes all of them", () => {
-    const bytes = new Uint8Array(DETECT_BYTES).fill(0x61)
+  it("auto detection holds the first 4096 bytes back, then hands ASCII on as it comes, then holds 64 KiB back from the first non-ASCII byte", () => {
     const decoder = csvText("auto")
-    expect(textOf(decoder.push(bytes.subarray(0, DETECT_BYTES - 1)))).toBe("")
-    const text = textOf(decoder.push(bytes.subarray(DETECT_BYTES - 1)))
-    expect(text.length).toBe(DETECT_BYTES)
-    expect(textOf(decoder.push(enc("b")))).toBe("b")
+    expect(textOf(decoder.push(new Uint8Array(4095).fill(0x61)))).toBe("")
+    expect(textOf(decoder.push(enc("b")))).toBe("a".repeat(4095) + "b")
+    expect(textOf(decoder.push(enc("c")))).toBe("c")
+    // é in UTF-8: 2 of the 64 Ki bytes
+    expect(textOf(decoder.push(enc("dé")))).toBe("d")
+    expect(textOf(decoder.push(new Uint8Array(64 * 1024 - 3).fill(0x65)))).toBe("")
+    expect(textOf(decoder.push(enc("f"))).length).toBe(64 * 1024 - 1)
+    // chosen: nothing is held back any more
+    expect(textOf(decoder.push(enc("g€")))).toBe("g€")
     expect(textOf(decoder.end())).toBe("")
-
-    const oneChunk = csvText("auto")
-    const all = textOf(oneChunk.push(bytes))
-    expect(all.length).toBe(DETECT_BYTES)
   })
 
   it("input shorter than the detection window is decoded at the end", () => {
