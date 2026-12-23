@@ -17,9 +17,13 @@
  *   goes on below its `<v>` and `<f>`, so their elements are skipped too,
  *   and only their direct text counts. The `<is>`'s text is rich text: its
  *   `<t>` elements, leaving out phonetic runs (`<rPh>`).
- * - The layout: `<dimension>`, `<col>` and `<mergeCell>` anywhere outside
- *   the sheet data, as wrappers such as `mc:AlternateContent` may hold them
- *   (of which one branch is read, here and in the sheet data).
+ * - The layout: `<dimension>` and `<mergeCell>` anywhere outside the sheet
+ *   data, and `<col>` anywhere inside a `<cols>` outside it, as wrappers
+ *   such as `mc:AlternateContent` may hold them (of which one branch is
+ *   read, here and in the sheet data). The schema allows a column record
+ *   only in a `<cols>`, and other elements named `col` sit elsewhere: the
+ *   anchors of form controls and OLE objects hold two `<xdr:col>` each,
+ *   and they aren't column records (nor counted against `maxColumns`).
  * - An `<extLst>` is skipped whole, wherever it is: in the worksheet, a row,
  *   a cell or an inline string. Each opaque element needs its own path to it.
  *
@@ -49,6 +53,7 @@ export interface SheetPass {
   readonly inlinePhonetic?: XmlRule
   readonly inlineText?: XmlRule
   readonly dimension?: XmlRule
+  /** A column record: a `<col>` in a `<cols>`. */
   readonly col?: XmlRule
   readonly mergeCell?: XmlRule
 }
@@ -71,7 +76,7 @@ export const sheetRules = (part: string, pass: SheetPass): XmlRules => ({
     [`${INLINE}//rPh`]: pass.inlinePhonetic ?? {},
     [`${INLINE}//t`]: pass.inlineText ?? {},
     "//dimension": pass.dimension ?? {},
-    "//col": pass.col ?? {},
+    "//cols//col": pass.col ?? {},
     "//mergeCell": pass.mergeCell ?? {}
   }
 })

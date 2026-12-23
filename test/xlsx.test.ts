@@ -885,7 +885,7 @@ describe("xlsx: sheet details", () => {
         name: "S",
         raw: `<worksheet xmlns="x" xmlns:mc="m"><mc:AlternateContent><mc:Choice><cols><col min="3" max="3" hidden="1"/></cols></mc:Choice></mc:AlternateContent>` +
           `<sheetData><row r="1"><c r="A1"><v>1</v></c></row><cols><col min="5" max="5" hidden="1"/></cols><mergeCells><mergeCell ref="E5:F6"/></mergeCells><x><dimension ref="A1:Z9"/></x></sheetData>` +
-          `<x><mergeCells><mergeCell ref="A1:B1"/></mergeCells></x><x><dimension ref="B2:C3"/><col min="7" max="7" hidden="1"/><mergeCell ref="D4:D5"/></x></worksheet>`
+          `<x><mergeCells><mergeCell ref="A1:B1"/></mergeCells></x><x><dimension ref="B2:C3"/><cols><col min="7" max="7" hidden="1"/></cols><mergeCell ref="D4:D5"/></x></worksheet>`
       }]
     })
     const exit = await details(bytes)
@@ -894,6 +894,37 @@ describe("xlsx: sheet details", () => {
       merges: [{ firstRow: 0, firstColumn: 0, lastRow: 0, lastColumn: 1 }, { firstRow: 3, firstColumn: 3, lastRow: 4, lastColumn: 3 }],
       dimension: { firstRow: 1, firstColumn: 1, lastRow: 2, lastColumn: 2 }
     })
+  })
+
+  it("a column record is a <col> in a <cols>: a bare <col> is not read", async () => {
+    const bytes = await xlsx({
+      sheets: [{
+        name: "S",
+        raw: `<worksheet xmlns="x"><col min="2" max="2" hidden="1"/><x><col min="3" max="3" hidden="1"/></x><cols><col min="4" max="4" hidden="1"/></cols>` +
+          `<sheetData/><col min="5" max="5" hidden="1"/></worksheet>`
+      }]
+    })
+    const exit = await details(bytes)
+    expect(Exit.isSuccess(exit) && exit.value).toEqual({ hiddenColumns: [{ first: 3, last: 3 }], merges: [] })
+  })
+
+  it("the <xdr:col> elements of form control anchors aren't column records, nor counted against maxColumns", async () => {
+    // two <xdr:col> per anchor: 8,193 anchors hold one more than the default maxColumns (16,384)
+    const controls = (n: number) =>
+      `<controls>${`<control><controlPr><anchor><from><xdr:col>1</xdr:col></from><to><xdr:col>2</xdr:col></to></anchor></controlPr></control>`.repeat(n)}</controls>`
+    const sheet = (n: number) =>
+      xlsx({
+        sheets: [{
+          name: "S",
+          raw: `<worksheet xmlns="x" xmlns:xdr="d"><cols><col min="3" max="4" hidden="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>${controls(n)}</worksheet>`
+        }]
+      })
+    const expected = { hiddenColumns: [{ first: 2, last: 3 }], merges: [] }
+    const many = await details(await sheet(8193))
+    expect(Exit.isSuccess(many) && many.value).toEqual(expected)
+    // a few anchors against a small limit: the one real record fits, the anchors' <xdr:col> elements would not
+    const few = await details(await sheet(3), { maxColumns: 4 })
+    expect(Exit.isSuccess(few) && few.value).toEqual(expected)
   })
 
   it("rows and cells are read below any wrapper: the sheet data in the part, a row in the sheet data, a cell in a row", async () => {
