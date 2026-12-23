@@ -144,7 +144,9 @@ describe("an inflate error after a parse error", () => {
     globalThis.DecompressionStream = Counting as unknown as typeof DecompressionStream
     try {
       const inflater = inflateRawWeb(compressed)
-      // the pump may take one more chunk (at most 64 KiB) before it sees the cap
+      // the pump may take one more chunk (at most 64 KiB) before it sees the cap;
+      // as Node's decompressor hands out 16 KiB chunks, this can't tell a cap up
+      // to 64 KiB too large from a right one
       const upper = HOLD_BYTES + 64 * 1024
       let handed = 0
       let most = 0
@@ -153,7 +155,7 @@ describe("an inflate error after a parse error", () => {
       const budgetEnd = performance.now() + 20_000
       /**
        * Lets the decompressor run ahead of the reader until the cap stops it:
-       * it holds HOLD_BYTES and has taken nothing more for 20 ticks and 250 ms.
+       * it holds HOLD_BYTES and has taken nothing more for 20 ticks and 50 ms.
        * Stops early once it is past the upper bound, or has taken everything,
        * or the time budget is used up. So how far it gets depends on the cap,
        * not on how busy the machine is.
@@ -171,7 +173,7 @@ describe("an inflate error after a parse error", () => {
             last = ahead
             still = 0
             since = performance.now()
-          } else if (ahead >= HOLD_BYTES && ++still >= 20 && performance.now() - since >= 250) return
+          } else if (ahead >= HOLD_BYTES && ++still >= 20 && performance.now() - since >= 50) return
           await tick()
         }
       }
