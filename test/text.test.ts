@@ -155,6 +155,53 @@ describe("text: TextInput", () => {
     )
   })
 
+  it("fatal UTF-8: the text returned before an error, and the text the error is given, are the valid text before the first invalid sequence, however the input is split", () => {
+    /** The text the pushes returned, then the `before` the error got (or the whole text, if none). */
+    const prefixOf = (input: TextInput<string>, pieces: ReadonlyArray<Uint8Array>): string => {
+      let text = ""
+      for (const piece of pieces) {
+        const out = input.push(piece)
+        if (Result.isFailure(out)) return text + out.failure
+        text += out.success
+      }
+      return text + Result.merge(input.end())
+    }
+    const withBefore = () => new TextInput<string>({ detect: "bom-only", encoding: "utf-8", fatal: true, invalid: (_, before) => before })
+    fc.assert(
+      fc.property(fc.boolean(), someBytes, fc.array(fc.nat(), { maxLength: 6 }), (bom, body, cuts) => {
+        const input = bom ? new Uint8Array([0xEF, 0xBB, 0xBF, ...body]) : body
+        fc.pre(!(input.length >= 2 && (input[0] === 0xFF || input[0] === 0xFE) && input[0] + input[1]! === 0x1FD))
+        const at = firstInvalidUtf8(input, true)
+        expect(prefixOf(withBefore(), split(input, cuts))).toBe(lenient(at < 0 ? input : input.subarray(0, at)))
+      }),
+      { numRuns: 3000 }
+    )
+    // a multibyte character split across pieces right before the invalid byte, and one cut short at the end
+    const encode = (s: string) => new TextEncoder().encode(s)
+    const cases: Array<[Uint8Array, string]> = [
+      [new Uint8Array([...encode("ab😀"), 0xFF, 0x41]), "ab😀"],
+      [new Uint8Array([...encode("ab€"), 0xE2, 0x82]), "ab€"]
+    ]
+    for (const [input, before] of cases) {
+      for (let c1 = 0; c1 <= input.length; c1++) {
+        for (let c2 = c1; c2 <= input.length; c2++) {
+          const pieces = [input.subarray(0, c1), input.subarray(c1, c2), input.subarray(c2)]
+          expect(prefixOf(withBefore(), pieces), `${c1}/${c2}`).toBe(before)
+        }
+      }
+    }
+  })
+
+  it("detection: the error after the bytes looked at is given the text before it, the ASCII before them included", () => {
+    const auto = new TextInput<string>({ detect: "bom-utf16-utf8-1252", fatal: true, invalid: (_, before) => before })
+    const input = new Uint8Array(3 + 2 * 40_000 + 1)
+    input.set([0x61, 0x62, 0x63])
+    for (let i = 3; i < input.length - 1; i += 2) input.set([0xC3, 0xA9], i)
+    input[input.length - 1] = 0xFF
+    // one piece: the ASCII, the bytes held back to choose UTF-8, and the invalid byte
+    expect(auto.push(input)).toEqual(Result.fail("abc" + "é".repeat(40_000)))
+  })
+
   it("fatal UTF-8 accepts U+FFFD in the input, before and after a split", () => {
     const input = new TextEncoder().encode("a\uFFFDb\uFFFD")
     for (let cut = 0; cut <= input.length; cut++) {
