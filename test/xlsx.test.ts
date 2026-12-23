@@ -549,6 +549,44 @@ describe("xlsx: where the workbook, shared-strings and styles elements are read"
     expect((Cell.value(row[3]!) as Date).toISOString()).toBe("2027-03-16T00:00:00.000Z")
   })
 
+  /** An extension list, as Excel writes it: elements of later versions or other applications, some named as those of the main schema. */
+  const extLst = (s: string) => `<extLst><ext uri="{0}" xmlns:x15="x15" xmlns:z="z">${s}</ext></extLst>`
+
+  it("not in an extension list: Excel's second <workbookPr> there doesn't decide the date system", async () => {
+    // what current Excel versions write, after the workbook's own <workbookPr>
+    const x15 = extLst(`<x15:workbookPr chartTrackingRefBase="1"/>`)
+    const wrapped = `<mc:AlternateContent xmlns:mc="m"><mc:Choice><workbookPr date1904="1"/></mc:Choice></mc:AlternateContent>`
+    const sheetsXml = `<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets>`
+    const day1 = async (workbookXml: string) => {
+      const { sheets } = await readOk({ workbookXml, xfs: [14], sheets: [{ name: "S", data: `<row><c s="0"><v>1</v></c></row>` }] })
+      return (Cell.value(sheets[0]![0]!.cells[0]!) as Date).toISOString().slice(0, 10)
+    }
+    expect(await day1(`<workbookPr date1904="1"/>${sheetsXml}${x15}`)).toBe("1904-01-02")
+    expect(await day1(`${x15}<workbookPr date1904="1"/>${sheetsXml}`)).toBe("1904-01-02")
+    expect(await day1(`${wrapped}${sheetsXml}${x15}`)).toBe("1904-01-02")
+    // nor can one there turn the 1904 system on
+    expect(await day1(`<workbookPr/>${sheetsXml}${extLst(`<x15:workbookPr date1904="1"/>`)}`)).toBe("1900-01-01")
+  })
+
+  it("not in an extension list: another application's lists there add no sheets, names, formats, styles or strings", async () => {
+    const book = (data: string): TestWorkbook => ({
+      sheets: [{ name: "A", data }],
+      workbookXml: `<sheets><sheet name="A" r:id="rId1"/></sheets><definedNames><definedName name="N">A!A1</definedName></definedNames>` +
+        extLst(`<z:sheets><z:sheet name="Z" r:id="rId1"/></z:sheets><z:definedNames><z:definedName name="Z">A!Z1</z:definedName></z:definedNames>`),
+      sharedStringsXml: `<sst xmlns="x"><si><t>one</t></si>${extLst(`<z:si><z:t>two</z:t></z:si>`)}</sst>`,
+      numFmts: { 200: "0.0" },
+      xfs: [200],
+      stylesExtra: extLst(`<z:numFmts><z:numFmt numFmtId="200" formatCode="yyyy"/></z:numFmts><z:cellXfs><z:xf numFmtId="14"/></z:cellXfs>`)
+    })
+    const { wb, sheets } = await readOk(book(`<row><c t="s"><v>0</v></c><c s="0"><v>1</v></c><c s="1"><v>1</v></c></row>`))
+    expect(wb.sheets.map((s) => s.name)).toEqual(["A"])
+    expect(wb.definedNames.map((n) => n.name)).toEqual(["N"])
+    // format 200 keeps its code, and style 1 is past the styles
+    expect(sheets[0]![0]!.cells.map((c) => [c._tag, Cell.value(c), c.numFmt])).toEqual([["Text", "one", undefined], ["Number", 1, "0.0"], ["Number", 1, undefined]])
+    // string 1 is past the strings
+    expect(await errorOf(book(`<row><c t="s"><v>1</v></c></row>`))).toMatchObject({ _tag: "MalformedFile", part: "xl/worksheets/sheet1.xml" })
+  })
+
   it("only inside their lists: a <sheet>, <numFmt> or <xf> elsewhere is ignored", async () => {
     const { wb, sheets } = await readOk({
       sheets: [{ name: "A", data: cells }, { name: "B" }],
@@ -856,6 +894,30 @@ describe("xlsx: sheet details", () => {
     })
     const read = await readExit(bytes)
     expect(Exit.isSuccess(read) && values(read.value.sheets[0]!)).toEqual([[0, false, [[0, "Number", 1]]], [1, false, [[1, "Number", 2], [2, "Number", 3]]]])
+  })
+
+  it("an extension list is skipped, for rows and layout: in the worksheet, in a row and in an inline string", async () => {
+    const extLst = (s: string) => `<extLst><ext uri="{0}" xmlns:z="z">${s}</ext></extLst>`
+    const bytes = await xlsx({
+      sheets: [{
+        name: "S",
+        raw: `<worksheet xmlns="x"><dimension ref="A1:B2"/><cols><col min="2" max="2" hidden="1"/></cols>` +
+          `<sheetData><row r="1"><c r="A1"><v>1</v></c>${extLst(`<z:c r="B1"><z:v>9</z:v></z:c>`)}</row>` +
+          `<row r="2"><c r="A2" t="inlineStr"><is><t>x</t>${extLst(`<z:t>y</z:t>`)}</is></c></row></sheetData><mergeCells><mergeCell ref="A1:A2"/></mergeCells>` +
+          extLst(
+            `<z:dimension ref="A1:Z9"/><z:cols><z:col min="5" max="5" hidden="1"/></z:cols><z:mergeCells><z:mergeCell ref="E5:F6"/></z:mergeCells>` +
+              `<z:sheetData><z:row r="3"><z:c r="A3"><z:v>3</z:v></z:c></z:row></z:sheetData>`
+          ) + `</worksheet>`
+      }]
+    })
+    const exit = await details(bytes)
+    expect(Exit.isSuccess(exit) && exit.value).toEqual({
+      hiddenColumns: [{ first: 1, last: 1 }],
+      merges: [{ firstRow: 0, firstColumn: 0, lastRow: 1, lastColumn: 0 }],
+      dimension: { firstRow: 0, firstColumn: 0, lastRow: 1, lastColumn: 1 }
+    })
+    const read = await readExit(bytes)
+    expect(Exit.isSuccess(read) && values(read.value.sheets[0]!)).toEqual([[0, false, [[0, "Number", 1]]], [1, false, [[0, "Text", "x"]]]])
   })
 
   it("a cell's content is skipped, as for rows, whatever its element names", async () => {

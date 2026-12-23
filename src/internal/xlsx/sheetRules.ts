@@ -19,12 +19,14 @@
  *   `<t>` elements, leaving out phonetic runs (`<rPh>`).
  * - The layout: `<dimension>`, `<col>` and `<mergeCell>` anywhere outside
  *   the sheet data, as wrappers such as `mc:AlternateContent` may hold them.
+ * - An `<extLst>` is skipped whole, wherever it is: in the worksheet, a row,
+ *   a cell or an inline string. Each opaque element needs its own path to it.
  *
  * @internal
  */
 import type { SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { XmlRule, XmlRules } from "../xml/rules.ts"
-import { malformed } from "./parts.ts"
+import { EXTENSIONS, malformed } from "./parts.ts"
 
 const SHEET_DATA = "//sheetData"
 const ROW = `${SHEET_DATA}//row`
@@ -57,6 +59,7 @@ export const sheetRules = (part: string, pass: SheetPass): XmlRules => ({
     [`${SHEET_DATA}//sheetData`]: "<sheetData> inside a <sheetData>",
     [`${ROW}//row`]: "<row> inside a <row>"
   },
+  skip: [EXTENSIONS, `${SHEET_DATA}${EXTENSIONS}`, `${INLINE}${EXTENSIONS}`],
   opaque: [SHEET_DATA, CELL],
   on: {
     [ROW]: pass.row ?? {},
