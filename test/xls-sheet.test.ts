@@ -8,6 +8,7 @@ import { Effect, Exit, Stream } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import * as Cell from "../src/Cell.ts"
 import { type Meter, noMeter } from "../src/internal/meter.ts"
+import { CHUNK_CELLS } from "../src/internal/rowChunks.ts"
 import { readGlobals } from "../src/internal/xls/globals.ts"
 import { BATCH_RECORDS, sheetRows } from "../src/internal/xls/sheet.ts"
 import type { LimitOverrides } from "../src/SpreadsheetLimits.ts"
@@ -72,6 +73,8 @@ const recordOffset = (book: X.TestBook, k: number): number => {
 }
 const one = (records: ReadonlyArray<Uint8Array>, globals: ReadonlyArray<Uint8Array> = [], biff: 5 | 8 = 8): X.TestBook => ({ biff, globals, sheets: [{ name: "S", records }] })
 
+/** The first sheet's rows in the reader's own chunks, before `Workbook.rows` cuts them by cells. */
+const readerRows = (wb: Workbook.Workbook) => wb[Workbook.RowsSource](wb.sheets[0]!, wb.limits)
 const values = (rows: ReadonlyArray<Workbook.Row>) => rows.map((r) => [r.index, r.hidden, r.cells.map((c) => [c.column, c._tag, Cell.value(c)])])
 /** The cells of a one-sheet book, as [row, column, tag, value]. */
 const cellsOf = async (records: ReadonlyArray<Uint8Array>, biff: 5 | 8 = 8) =>
@@ -557,11 +560,15 @@ describe("xls sheet: emitting rows", () => {
     ])
   })
 
-  it("ROW-only rows come out in chunks of at most BATCH_RECORDS rows", async () => {
+  it("ROW-only rows come out of the reader in chunks of at most BATCH_RECORDS rows, cut to CHUNK_CELLS by Workbook.rows", async () => {
     const wb = await Effect.runPromise(Xls.read(X.xls(one(Array.from({ length: 10 * BATCH_RECORDS }, (_, r) => X.row(r))))))
-    const chunks = Array.from(await Effect.runPromise(Stream.runCollect(Stream.chunks(Workbook.rows(wb, 0)))))
+    const chunks = Array.from(await Effect.runPromise(Stream.runCollect(Stream.chunks(readerRows(wb)))))
     expect(chunks.reduce((n, c) => n + c.length, 0)).toBe(10 * BATCH_RECORDS)
     expect(Math.max(...chunks.map((c) => c.length))).toBe(BATCH_RECORDS)
+    // an empty row counts as one cell in a chunk of Workbook.rows
+    const cut = Array.from(await Effect.runPromise(Stream.runCollect(Stream.chunks(Workbook.rows(wb, 0)))))
+    expect(cut.reduce((n, c) => n + c.length, 0)).toBe(10 * BATCH_RECORDS)
+    expect(Math.max(...cut.map((c) => c.length))).toBe(CHUNK_CELLS)
   })
 
   it("repeated ROW records give one row each, hidden if any of them hides it", async () => {
@@ -771,7 +778,7 @@ describe("xls sheet: the rows' work", () => {
     // the work meter is told each turn's steps as its pull ends, right before the turn's chunk goes out
     const events: Array<readonly ["steps" | "rows", number]> = []
     const meter: Meter = { add: (unit, count) => void (unit === "steps" && events.push(["steps", count])), turn: () => {} }
-    await Effect.runPromise(metered(meter, Stream.runForEachArray(Workbook.rows(wb, 0), (chunk) => Effect.sync(() => void events.push(["rows", chunk.length])))))
+    await Effect.runPromise(metered(meter, Stream.runForEachArray(readerRows(wb), (chunk) => Effect.sync(() => void events.push(["rows", chunk.length])))))
     const turns: Array<readonly [number, number]> = []
     // progress: k up to events.length
     for (let k = 0; k + 1 < events.length; k++) {
