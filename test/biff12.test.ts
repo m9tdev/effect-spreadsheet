@@ -335,7 +335,14 @@ describe("fixed record layouts", () => {
           buffer.set(data, before)
           const record = { bytes: buffer, start: before, end: before + data.length, data: buffer.subarray(before, before + data.length) }
           const want = onView(data.slice())
-          for (const f of [new FixedReader().fixedIn(record, 0)!, new FixedReader().fixed(record.data, 0)!]) {
+          // one reader, pointed at a longer record first: the bound is this record's, not the last one's
+          const reader = new FixedReader()
+          const longer = new Uint8Array(64).fill(0x5A)
+          const points = [() => reader.fixedIn(record, 0)!, () => reader.fixed(record.data, 0)!]
+          for (const point of points) {
+            reader.fixedIn({ bytes: longer, start: 0, end: 64, data: longer }, 0)
+            reader.fixed(longer, 0)
+            const f = point()
             expect([f.u8(at), f.u16(at), f.i32(at), f.u32(at), f.f64(at)])
               .toEqual([want.u8(at), want.u16(at), want.i32(at), want.i32(at) >>> 0, want.f64(at)])
           }
