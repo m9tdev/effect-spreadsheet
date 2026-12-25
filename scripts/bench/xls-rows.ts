@@ -2,8 +2,8 @@
  * Streams the rows of a synthetic 65 536-row XLS (BIFF8's maximum) and reports the time and
  * the longest event-loop pause (PLAN.md performance check). Not a test: the
  * numbers depend on the machine and its load (cpuMs less so than ms).
- * Run: [BENCH_ROUNDS=n] node scripts/bench/xls-rows.ts [rows] [wide | row-only] (BENCH_ROUNDS:
- * see rounds.ts); with `wide`, each row is
+ * Run: [BENCH_ROUNDS=n] node [--expose-gc] scripts/bench/xls-rows.ts [rows] [wide | row-only]
+ * (BENCH_ROUNDS and --expose-gc: see rounds.ts). With `wide`, each row is
  * 16 384 empty cells in 4 MULBLANK records instead (few records, many cells);
  * with `row-only`, `rows` ROW records without cells (default 10 million, rows
  * 0 to 65 535 over and over: one record of 20 bytes each).

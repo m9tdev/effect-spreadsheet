@@ -2,8 +2,8 @@
  * Opens synthetic XLS workbooks whose globals substream is nearly all of
  * the file and reports the time and the longest event-loop pause of
  * `Xls.read`. Not a test: the numbers depend on the machine and its load.
- * Run: [BENCH_ROUNDS=n] node scripts/bench/xls-globals.ts <case> [megabytes] (BENCH_ROUNDS:
- * see rounds.ts), where case is
+ * Run: [BENCH_ROUNDS=n] node [--expose-gc] scripts/bench/xls-globals.ts <case> [megabytes]
+ * (BENCH_ROUNDS and --expose-gc: see rounds.ts), where case is
  * `xf` (XF records), `format` (FORMAT records), `sst` (one SST of short
  * strings over CONTINUEs), `sst-wide` (the same with 16-bit characters,
  * CJK), `names` (NAME records) or `continue` (empty

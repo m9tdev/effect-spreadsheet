@@ -3,8 +3,9 @@
  * fields, numbers and non-ASCII characters; the delimiter guessed and the
  * encoding detected) and reports the time and the longest event-loop pause.
  * Not a test: the numbers depend on the machine and its load (cpuMs less
- * so than ms). Run: [BENCH_ROUNDS=n] node scripts/bench/csv-rows.ts [rows] [encoding]
- * (BENCH_ROUNDS: see rounds.ts)
+ * so than ms). Run:
+ * [BENCH_ROUNDS=n] node [--expose-gc] scripts/bench/csv-rows.ts [rows] [encoding]
+ * (BENCH_ROUNDS and --expose-gc: see rounds.ts)
  */
 import { Effect, Stream } from "effect"
 import { monitorEventLoopDelay } from "node:perf_hooks"

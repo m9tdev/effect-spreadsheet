@@ -1,7 +1,9 @@
 /**
  * Streams the rows of a synthetic 200 000-row XLSX and reports the time and
  * the longest event-loop pause (PLAN.md performance check). Not a test: the
- * numbers depend on the machine and its load (cpuMs less so than ms). Run: [BENCH_ROUNDS=n] node scripts/bench/xlsx-rows.ts [rows] (see rounds.ts)
+ * numbers depend on the machine and its load (cpuMs less so than ms). Run:
+ * [BENCH_ROUNDS=n] node [--expose-gc] scripts/bench/xlsx-rows.ts [rows]
+ * (BENCH_ROUNDS and --expose-gc: see rounds.ts)
  */
 import { Effect, Stream } from "effect"
 import { monitorEventLoopDelay } from "node:perf_hooks"
