@@ -9,12 +9,19 @@
  * - big.xlsb: 200 000 rows of every cell record kind, as `xlsb-rows.ts`, deflated.
  * - big.xls: 65 536 rows (BIFF8's limit) of `test/helpers/big-xls.ts`.
  * - big.csv: 200 000 rows of `csv-rows.ts` (UTF-8, quoted fields, CRLF).
+ * - narrow.csv: 1 000 000 rows of two numbers (`123456,7890.12`).
+ * - narrow.xlsx, narrow.xlsb: 1 000 000 rows of one number cell (deflated).
+ * - narrow.xls: 65 536 rows of one number cell.
+ * Narrow rows are where a consumer's few Effect operations per row add up
+ * the most per cell read.
  */
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { bigXls } from "../../test/helpers/big-xls.ts"
 import { bigXlsx } from "../../test/helpers/big-xlsx.ts"
+import * as X from "../../test/helpers/xls.ts"
 import * as B from "../../test/helpers/xlsb.ts"
+import { xlsx } from "../../test/helpers/xlsx.ts"
 
 const dir = process.argv[2]
 if (dir === undefined) throw new Error("usage: write-synthetic.ts DIR")
@@ -54,7 +61,28 @@ for (let i = 0; i < rows; i++) {
   lines.push(`${i},"Name ${i % 997}, Jr.",Zürich ${i % 31},${(i * 1.25).toFixed(2)},"said ""hi"" ${i % 7}",2024-0${1 + i % 9}-1${i % 10}`)
 }
 
+const narrowRows = 1_000_000
+const narrowCsv: Array<string> = []
+const narrowXml: Array<string> = []
+const narrowBin: Array<Uint8Array> = []
+// progress: i up to narrowRows
+for (let i = 0; i < narrowRows; i++) {
+  narrowCsv.push(`${100_000 + (i % 900_000)},${((i * 37) % 10_000) + 0.12}`)
+  narrowXml.push(`<row r="${i + 1}"><c r="A${i + 1}"><v>${i * 1.5}</v></c></row>`)
+  narrowBin.push(B.rowHdr(i, false), B.real(0, i * 1.5))
+}
+const xlsRecords: Array<Uint8Array> = []
+// progress: block up to 65 536 by 32, r within the block
+for (let block = 0; block < 65_536; block += 32) {
+  for (let r = block; r < block + 32; r++) xlsRecords.push(X.row(r))
+  for (let r = block; r < block + 32; r++) xlsRecords.push(X.number(r, 0, 0, r * 1.5))
+}
+
 const files: Array<readonly [string, Uint8Array]> = [
+  ["narrow.csv", new TextEncoder().encode(narrowCsv.join("\n") + "\n")],
+  ["narrow.xlsx", await xlsx({ sheets: [{ name: "Narrow", data: narrowXml.join("") }] })],
+  ["narrow.xlsb", await B.xlsb({ method: "deflate", sheets: [{ name: "Narrow", part: B.sheetBin(narrowBin) }] })],
+  ["narrow.xls", X.xls({ globals: [X.xf(0)], sheets: [{ name: "Narrow", records: xlsRecords }] })],
   ["big.xlsx", await bigXlsx(rows)],
   ["big.xlsb", xlsb],
   ["big.xls", bigXls(65_536)],
