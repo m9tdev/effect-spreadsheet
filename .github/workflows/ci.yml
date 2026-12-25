@@ -38,10 +38,17 @@ jobs:
       # tsconfig.build.json has types: [], so this also catches Node globals in src
       - run: pnpm build
 
+  # Vitest splits the test files into 4 groups, one per runner; every file
+  # runs in exactly one shard. fail-fast is off so one failing shard doesn't
+  # cancel the others' results.
   test:
-    name: Tests
+    name: Tests (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -52,7 +59,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # SheetJS, as a test-only oracle, pinned to the commit AGENTS.md names.
       - uses: ./.github/actions/sheetjs
-      - run: pnpm test
+      - run: pnpm test --shard=${{ matrix.shard }}/4
         env:
           SHEETJS_DIR: ${{ runner.temp }}/sheetjs
           # fail instead of skipping the oracle tests if SheetJS is missing
