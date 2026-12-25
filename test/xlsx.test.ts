@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { Effect, Exit, Stream } from "effect"
 import { describe, expect, it } from "vitest"
 import * as Cell from "../src/Cell.ts"
@@ -1358,5 +1359,20 @@ describe("xlsx: inflate budget across reads of one workbook", () => {
     const raised = await rowsExit(tight, "Big", { maxDecompressedBytes: Infinity })
     expect(Exit.isSuccess(raised) && raised.value.length).toBe(2000)
     expect(Exit.isSuccess(await detailsExit(tight, "Big", { maxDecompressedBytes: Infinity }))).toBe(true)
+  })
+})
+
+describe("xlsx: input bytes on a SharedArrayBuffer", () => {
+  it("reads the same workbook as from an ArrayBuffer", async () => {
+    const plain = new Uint8Array(readFileSync(new URL("corpus/generated/features.xlsx", import.meta.url)))
+    const shared = new Uint8Array(new SharedArrayBuffer(plain.length))
+    shared.set(plain)
+    const fromPlain = await readExit(plain)
+    const fromShared = await readExit(shared)
+    if (Exit.isFailure(fromPlain)) throw new Error(`read failed: ${JSON.stringify(failureOf(fromPlain))}`)
+    if (Exit.isFailure(fromShared)) throw new Error(`read failed: ${JSON.stringify(failureOf(fromShared))}`)
+    expect(fromShared.value.wb.sheets).toEqual(fromPlain.value.wb.sheets)
+    expect(fromShared.value.sheets.map(values)).toEqual(fromPlain.value.sheets.map(values))
+    expect(fromPlain.value.sheets.flat().length).toBeGreaterThan(0)
   })
 })
