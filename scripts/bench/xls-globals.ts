@@ -2,7 +2,8 @@
  * Opens synthetic XLS workbooks whose globals substream is nearly all of
  * the file and reports the time and the longest event-loop pause of
  * `Xls.read`. Not a test: the numbers depend on the machine and its load.
- * Run: node scripts/bench/xls-globals.ts <case> [megabytes], where case is
+ * Run: [BENCH_ROUNDS=n] node scripts/bench/xls-globals.ts <case> [megabytes] (BENCH_ROUNDS:
+ * see rounds.ts), where case is
  * `xf` (XF records), `format` (FORMAT records), `sst` (one SST of short
  * strings over CONTINUEs), `sst-wide` (the same with 16-bit characters,
  * CJK), `names` (NAME records) or `continue` (empty
@@ -13,6 +14,7 @@
 import { Effect, Exit } from "effect"
 import { monitorEventLoopDelay } from "node:perf_hooks"
 import * as Xls from "../../src/xls/index.ts"
+import { eachRound, roundField } from "./rounds.ts"
 
 const kind = process.argv[2] ?? "xf"
 const target = Number(process.argv[3] ?? 100) * 1024 * 1024
@@ -132,31 +134,34 @@ if (kind === "sst" || kind === "sst-wide") {
 w.record(0x000A, () => {})
 const bytes = w.bytes.slice(0, w.at)
 
-const histogram = monitorEventLoopDelay({ resolution: 1 })
-let maxGap = 0
-let last = performance.now()
-const timer = setInterval(() => {
-  const now = performance.now()
-  maxGap = Math.max(maxGap, now - last)
-  last = now
-}, 1)
-histogram.enable()
-const start = performance.now()
-const exit = await Effect.runPromise(Effect.exit(Xls.read(bytes, {
-  limits: { maxSharedStrings: Infinity, maxDecompressedBytes: Infinity, maxDefinedNames: Infinity }
-})))
-const elapsed = performance.now() - start
-await new Promise((r) => setTimeout(r, 20))
-histogram.disable()
-clearInterval(timer)
-console.log(JSON.stringify({
-  case: kind,
-  records: count,
-  fileBytes: bytes.length,
-  outcome: Exit.isSuccess(exit)
-    ? { sheets: exit.value.sheets.length, definedNames: exit.value.definedNames.length }
-    : String(exit.cause),
-  ms: Math.round(elapsed),
-  maxEventLoopPauseMs: Math.round(maxGap),
-  eventLoopDelayMaxMs: Math.round(histogram.max / 1e6)
-}))
+await eachRound(async (round) => {
+  const histogram = monitorEventLoopDelay({ resolution: 1 })
+  let maxGap = 0
+  let last = performance.now()
+  const timer = setInterval(() => {
+    const now = performance.now()
+    maxGap = Math.max(maxGap, now - last)
+    last = now
+  }, 1)
+  histogram.enable()
+  const start = performance.now()
+  const exit = await Effect.runPromise(Effect.exit(Xls.read(bytes, {
+    limits: { maxSharedStrings: Infinity, maxDecompressedBytes: Infinity, maxDefinedNames: Infinity }
+  })))
+  const elapsed = performance.now() - start
+  await new Promise((r) => setTimeout(r, 20))
+  histogram.disable()
+  clearInterval(timer)
+  console.log(JSON.stringify({
+    ...roundField(round),
+    case: kind,
+    records: count,
+    fileBytes: bytes.length,
+    outcome: Exit.isSuccess(exit)
+      ? { sheets: exit.value.sheets.length, definedNames: exit.value.definedNames.length }
+      : String(exit.cause),
+    ms: Math.round(elapsed),
+    maxEventLoopPauseMs: Math.round(maxGap),
+    eventLoopDelayMaxMs: Math.round(histogram.max / 1e6)
+  }))
+})
