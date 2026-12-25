@@ -2,12 +2,14 @@
  * Opening a zip package workbook (XLSX, XLSB): the walk both formats share,
  * from the package relationships to a `Workbook`. A format gives its part
  * readers (`PackageFormat`); this module finds the workbook part, reads the
- * shared strings and styles, resolves each sheet to its part once, at
- * open, and builds the workbook from one source per sheet.
+ * styles and defined names, resolves each sheet to its part once, at open,
+ * and builds the workbook from one source per sheet. The shared strings are
+ * read later, once per workbook, when a sheet's rows are first read: opening
+ * a workbook, listing its sheets or reading their details never reads them.
  *
  * @internal
  */
-import { Effect, type Stream } from "effect"
+import { Effect, Stream } from "effect"
 import { MalformedFile, type SpreadsheetError } from "../SpreadsheetError.ts"
 import type { Limits } from "../SpreadsheetLimits.ts"
 import type { DefinedName, Row, SheetDetails, Visibility, Workbook } from "../Workbook.ts"
@@ -50,14 +52,20 @@ export interface SheetContext {
   readonly limits: Limits
 }
 
-/** A package format's own part readers. */
+/**
+ * A package format's own part readers. `readWorkbook`, `readStyles` and
+ * `definedNames` run at open, so their errors fail the open. `readStrings`
+ * runs once, with the open's limits and reader, when the first rows of any
+ * sheet are read: its error fails that read, and every later rows read
+ * fails the same way, while the open and sheet details still succeed.
+ */
 export interface PackageFormat<W extends { readonly sheets: ReadonlyArray<SheetEntry>; readonly date1904: boolean }> {
   readonly format: "xlsx" | "xlsb"
   readonly malformed: (reason: string, part?: string) => MalformedFile
   readonly readWorkbook: (archive: Archive, entry: LocatedEntry, limits: Limits) => Effect.Effect<W, SpreadsheetError>
   readonly readStrings: (archive: Archive, entry: LocatedEntry, limits: Limits) => Effect.Effect<ReadonlyArray<string>, SpreadsheetError>
   readonly readStyles: (archive: Archive, entry: LocatedEntry, limits: Limits) => Effect.Effect<CellStyles, SpreadsheetError>
-  /** The defined names, read after the strings and styles; `rels` are the workbook part's. */
+  /** The defined names, read after the styles; `rels` are the workbook part's. */
   readonly definedNames: (
     workbook: W,
     rels: Rels,
@@ -100,9 +108,10 @@ export const workbookPart = (archive: Archive, fallback: string, limits: Limits)
 
 /**
  * Opens the workbook of a package from its workbook part (`workbookPart`):
- * the part, its relationships, the shared strings, styles and defined
- * names, and one source per sheet. A sheet whose part is missing or can't
- * be named still opens; reading it fails.
+ * the part, its relationships, styles and defined names, and one source per
+ * sheet. The shared strings are read on the first rows read of any sheet,
+ * once. A sheet whose part is missing or can't be named still opens;
+ * reading it fails.
  */
 export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntry>; readonly date1904: boolean }>(
   archive: Archive,
@@ -130,7 +139,14 @@ export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntr
 
     const stringsEntry = rels.part("sharedStrings")
     const stylesEntry = rels.part("styles")
-    const strings = stringsEntry === undefined ? undefined : yield* f.readStrings(archive, stringsEntry, limits)
+    // Read on the first rows read of any sheet, with the open's limits and
+    // reader (`readStrings` reads as `readers.open`), and kept for the
+    // workbook's life. A failure is kept too, so every rows read fails the
+    // same way; an interrupted read is not kept and starts again next time,
+    // suspended so each run fills a list of its own.
+    const strings: Effect.Effect<ReadonlyArray<string> | undefined, SpreadsheetError> = stringsEntry === undefined
+      ? Effect.undefined
+      : yield* Effect.cached(Effect.suspend(() => f.readStrings(archive, stringsEntry, limits)))
     const styles: CellStyles = stylesEntry === undefined ? NO_STYLES : yield* f.readStyles(archive, stylesEntry, limits)
     const definedNames = yield* f.definedNames(workbook, rels, archive, limits)
 
@@ -149,13 +165,14 @@ export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntr
           return {
             _tag: "Cells",
             rows: (effective) =>
-              f.rows(archive.read(entry, reader, effective), {
-                part: entry.name,
-                strings,
-                styles,
-                date1904: workbook.date1904,
-                limits: effective
-              }),
+              Stream.unwrap(Effect.map(strings, (strings) =>
+                f.rows(archive.read(entry, reader, effective), {
+                  part: entry.name,
+                  strings,
+                  styles,
+                  date1904: workbook.date1904,
+                  limits: effective
+                }))),
             details: (effective) => f.details(archive.read(entry, reader, effective), entry.name, effective)
           }
         }

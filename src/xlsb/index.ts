@@ -15,11 +15,13 @@
  * An XLSB file is a zip package like XLSX, whose parts hold BIFF12 records
  * instead of XML. Reading opens the zip, follows the package relationships
  * to the workbook part, and reads the sheet list, date system, defined
- * names, shared strings and number formats. Sheets are read lazily: each
- * `Workbook.rows` run inflates that sheet's part and walks its records as
- * a stream; `Workbook.sheetDetails` reads its hidden columns, merges and
- * declared dimension in one pass. Hidden rows are emitted with
- * `hidden: true`. Macros are ignored; chart, dialog and macro sheets have
+ * names and number formats. Sheets are read lazily: each `Workbook.rows`
+ * run inflates that sheet's part and walks its records as a stream;
+ * `Workbook.sheetDetails` reads its hidden columns, merges and declared
+ * dimension in one pass. The shared strings are read once, by the first
+ * `Workbook.rows` run of any sheet: an error in them fails that run and
+ * every later one, not the open or `Workbook.sheetDetails`. Hidden rows
+ * are emitted with `hidden: true`. Macros are ignored; chart, dialog and macro sheets have
  * no rows.
  *
  * Values: text (shared, inline and rich strings, a formula's string

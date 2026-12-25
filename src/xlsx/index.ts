@@ -12,11 +12,13 @@
  * ```
  *
  * Reading opens the zip, follows the package relationships to the workbook
- * part, and reads the sheet list, defined names, date system, shared
- * strings and number formats. Sheets are read lazily: each
- * `Workbook.rows` run inflates and parses that sheet's part as a stream;
- * `Workbook.sheetDetails` reads its hidden columns, merges and declared
- * dimension in one pass.
+ * part, and reads the sheet list, defined names, date system and number
+ * formats. Sheets are read lazily: each `Workbook.rows` run inflates and
+ * parses that sheet's part as a stream; `Workbook.sheetDetails` reads its
+ * hidden columns, merges and declared dimension in one pass. The shared
+ * strings are read once, by the first `Workbook.rows` run of any sheet:
+ * an error in them fails that run and every later one, not the open or
+ * `Workbook.sheetDetails`.
  * Macro-enabled workbooks (`.xlsm`) read the same way; their macros are
  * ignored. Chart sheets, dialog sheets and macro sheets have no rows.
  *
