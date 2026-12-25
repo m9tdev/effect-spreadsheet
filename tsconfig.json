@@ -36,5 +36,5 @@
       }
     ]
   },
-  "include": ["src", "test", "scripts/bench", "vitest.config.ts"]
+  "include": ["src", "test", "scripts/bench", "scripts/mutants.ts", "vitest.config.ts"]
 }

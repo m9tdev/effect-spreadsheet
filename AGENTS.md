@@ -77,6 +77,41 @@ Read PLAN.md first. This is the project's rulebook.
   enforces, or only checking that code runs without asserting behaviour.
   Simple tests that cover real behaviour are fine.
 - `pnpm check` (tsc) and `pnpm test` must pass before any merge.
+- A test that bounds time counts work instead (`test/helpers/meter.ts`),
+  or leaves at least 10x headroom: timing tests flake when the machine is
+  busy.
+
+## Ready for review
+Past reviews sent changes back for the same four reasons. Check these on
+the branch head before you call a change ready, and before you review one.
+1. **Speed against main.** For any change under `src/`, run
+   `node scripts/bench/compare.ts scripts/bench/tiny-reads.ts` and the
+   bench of each format the change touches (`scripts/bench/*.ts`, through
+   `compare.ts`). Per-call set-up work (a table, a cache, a WeakSet, an
+   extra stream or generator per read) hides in big-file benches and shows
+   on tiny reads and error paths. A SLOWER line is a blocker unless the PR
+   gives the number and the reason.
+2. **Tests that catch the change.** Run `node scripts/mutants.ts` (commit
+   first). Each surviving mutant that changes behaviour is a blocker: add
+   a test that fails with it. Also try the mutants the script can't make:
+   a bound replaced by a looser one, a reset dropped, a counter not
+   charged.
+3. **Hostile input.** For each new buffer, accumulator, cache or loop, name
+   the `SpreadsheetLimits` field that bounds it and the place it yields.
+   Then try it at the default limits against main: one huge element or tag,
+   many distinct ids or styles, long runs of empty records. Compare peak
+   memory and the longest event-loop pause. A new unbounded buffer or a
+   pause that grows with the input is a blocker (Safety 3, 4 and 6).
+4. **PR text.** Every sentence must be true on this head. Check the strong
+   ones first: "every", "all", "any", "same error", "identical",
+   "0 differences", "fails at least one test", "no slower". Each number says
+   which in-repo command gave it. A sentence your check shows false is a
+   blocker; reword it or fix the code.
+
+What is not a blocker: a behaviour difference that the PR lists as
+intended, a claim whose evidence is outside the repo but which your own
+checks don't contradict (say what you could not re-run), style, and
+speculative edge cases. Report those as notes.
 
 ## Process
 - Work on a branch in a git worktree. Main only moves by merges after a
