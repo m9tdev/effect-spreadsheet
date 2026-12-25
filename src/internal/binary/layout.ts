@@ -129,7 +129,11 @@ export class FixedReader implements Fixed {
   }
 
   u16(at: number): number {
-    return this.byte(at) | (this.byte(at + 1) << 8)
+    if ((at >>> 0) + 2 > this.length) return this.byte(at) | (this.byte(at + 1) << 8)
+    // inside the record: one check for both bytes
+    const d = this.bytes
+    const k = this.base + at
+    return d[k]! | (d[k + 1]! << 8)
   }
 
   u32(at: number): number {
@@ -137,7 +141,11 @@ export class FixedReader implements Fixed {
   }
 
   i32(at: number): number {
-    return this.byte(at) | (this.byte(at + 1) << 8) | (this.byte(at + 2) << 16) | (this.byte(at + 3) << 24)
+    if ((at >>> 0) + 4 > this.length) return this.byte(at) | (this.byte(at + 1) << 8) | (this.byte(at + 2) << 16) | (this.byte(at + 3) << 24)
+    // inside the record: one check for all four bytes
+    const d = this.bytes
+    const k = this.base + at
+    return d[k]! | (d[k + 1]! << 8) | (d[k + 2]! << 16) | (d[k + 3]! << 24)
   }
 
   f64(at: number): number {
