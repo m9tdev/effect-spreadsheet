@@ -30,17 +30,19 @@
 // Needs SheetJS (SHEETJS_DIR, default ~/sheetjs) for A, B, E, F, G and H: they are skipped,
 // not failed, without it (C and D use a fake SheetJS); with REQUIRE_ORACLE=1 they fail.
 // Linux `ps` for the child lookup. Stale temp dirs from a SIGKILLed run are removed at the
-// next start.
+// next start. The cases are independent (each has its own cache dir under the temp dir), so they
+// run at the same time; each case's lines are printed together, in case order.
 // Usage: node scripts/corpus/oracle-selftest.mjs
 //   ORACLE_SELFTEST_ONLY=G,H        run only these cases (A-H, G1, G2; unknown names exit 2)
 //   ORACLE_SELFTEST_G2_TIMEOUT_MS=N G2 child timeout in ms (positive integer, default 60000)
 //   ORACLE_SELFTEST_G2_TZ=Zone      G2's zone, only to show the offset-0 guard (e.g. Bogus/Zone)
 
-import { execFileSync, spawn } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const { childErrorDetail, parseFlags, SHEETJS_ENTRY } = await import(path.join(HERE, "lib.mjs"))
@@ -60,6 +62,7 @@ for (const d of fs.readdirSync(os.tmpdir())) {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `oracle-selftest-${process.pid}-`))
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { fs.rmSync(tmp, { recursive: true, force: true }); process.exit(1) })
 const haveSheetJS = fs.existsSync(SHEETJS_ENTRY)
+const execFileAsync = promisify(execFile)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 const childrenOf = (pid) => {
@@ -67,11 +70,21 @@ const childrenOf = (pid) => {
 }
 
 let failed = 0, ran = 0
-const skip = (name, why) => console.log(`skip ${name}  — ${why}`)
-const check = (name, ok, detail = "") => { ran++; console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? "  — " + detail : ""}`); if (!ok) failed++ }
+// Each case gets a report: its own cache dir (`cache`) and its own lines, printed when it ends.
+function newReport(name) {
+  const cache = path.join(tmp, name.replace(/\W+/g, "_"))
+  fs.mkdirSync(cache, { recursive: true })
+  const lines = []
+  return {
+    cache,
+    lines,
+    skip: (label, why) => lines.push(`skip ${label}  — ${why}`),
+    check: (label, ok, detail = "") => { ran++; lines.push(`${ok ? "ok  " : "FAIL"} ${label}${detail ? "  — " + detail : ""}`); if (!ok) failed++ }
+  }
+}
 
-function startOracle(env, args) {
-  const p = spawn(process.execPath, [ORACLE, "--source", "hidden-rows", "--force", ...args], { env: { ...process.env, CORPUS_CACHE_DIR: tmp, ...env }, stdio: ["ignore", "pipe", "pipe"] })
+function startOracle(cache, env, args) {
+  const p = spawn(process.execPath, [ORACLE, "--source", "hidden-rows", "--force", ...args], { env: { ...process.env, CORPUS_CACHE_DIR: cache, ...env }, stdio: ["ignore", "pipe", "pipe"] })
   let out = ""
   p.stdout.on("data", (d) => { out += d })
   p.stderr.on("data", (d) => { out += d })
@@ -82,9 +95,9 @@ function startOracle(env, args) {
 // Exit code the parent's own handler uses (128 + signal number); SIGKILL can't be handled.
 const HANDLED_EXIT = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }
 
-async function killCase(name, signal) {
+async function killCase({ cache, check }, name, signal) {
   // Probes on hidden-rows/hidden-row.* hang in SheetJS; give them a long timeout so they're still hanging when we kill.
-  const o = startOracle({}, ["--jobs", "3", "--probe-timeout", "120", "--timeout", "120"])
+  const o = startOracle(cache, {}, ["--jobs", "3", "--probe-timeout", "120", "--timeout", "120"])
   let kids = []
   for (let i = 0; i < 40 && kids.length < 3; i++) { await sleep(250); kids = childrenOf(o.p.pid) }
   await sleep(2000) // let them get into the hanging probes
@@ -100,12 +113,11 @@ async function killCase(name, signal) {
   for (const pid of left) { try { process.kill(pid, "SIGKILL") } catch {} }
 }
 
-async function tooBigCase(name) {
-  const o = startOracle({ ORACLE_MAX_CELLS: "5" }, ["--no-probe", "--format", "xlsx", "--jobs", "2"])
+async function tooBigCase({ cache, check }, name) {
+  const o = startOracle(cache, { ORACLE_MAX_CELLS: "5" }, ["--no-probe", "--format", "xlsx", "--jobs", "2"])
   const r = await o.exited
   check(`${name}: oracle exits 0`, r.code === 0, `exit ${r.code ?? r.sig}`)
-  const dir = path.join(tmp, "expected")
-  // --force rewrote every xlsx parse result in this run; earlier cases may have left other formats.
+  const dir = path.join(cache, "expected")
   const docs = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => !f.includes(".stream.")).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"))).filter((d) => d.format === "xlsx") : []
   const big = docs.filter((d) => d.status === "tooBig")
   check(`${name}: xlsx results are tooBig`, big.length > 0 && big.length === docs.length, `${big.length}/${docs.length}`)
@@ -113,9 +125,9 @@ async function tooBigCase(name) {
   check(`${name}: every tooBig doc keeps reason, options, workbook, counts, sheetjsVersion`, big.length > 0 && complete.length === big.length, big[0] ? Object.keys(big[0]).join(",") : "")
 }
 
-async function maxBytesCase(name) {
+async function maxBytesCase({ cache, check }, name) {
   const docFor = () => {
-    const dir = path.join(tmp, "expected")
+    const dir = path.join(cache, "expected")
     for (const f of fs.readdirSync(dir)) {
       if (f.includes(".stream.")) continue
       const p = path.join(dir, f), d = JSON.parse(fs.readFileSync(p, "utf8"))
@@ -124,7 +136,7 @@ async function maxBytesCase(name) {
     return null
   }
   const args = ["--source", "generated", "--format", "xlsx", "--no-probe", "--jobs", "2"]
-  let r = await startOracle({}, args).exited
+  let r = await startOracle(cache, {}, args).exited
   const first = docFor()
   check(`${name}: features.xlsx parsed without a cap`, r.code === 0 && first?.d.status === "ok", `exit ${r.code ?? r.sig}, status ${first?.d.status}`)
   if (!first) return
@@ -132,17 +144,17 @@ async function maxBytesCase(name) {
   const bytes = Buffer.byteLength(text, "utf8"), chars = text.length
   check(`${name}: expected JSON has more bytes than chars`, bytes - chars >= 40, `${bytes} bytes, ${chars} chars`)
   const cap = Math.floor((bytes + chars) / 2) // over the char count, under the byte count
-  r = await startOracle({ ORACLE_MAX_BYTES: String(cap) }, args).exited
+  r = await startOracle(cache, { ORACLE_MAX_BYTES: String(cap) }, args).exited
   const second = docFor()
   check(`${name}: cap ${cap} (between ${chars} chars and ${bytes} bytes) gives tooBig`, second?.d.status === "tooBig" && /over \d+ bytes/.test(second.d.reason ?? ""), `status ${second?.d.status}, reason ${second?.d.reason}`)
 }
 
-async function timeZoneCase(name, { g1 = true, g2 = true } = {}) {
+async function timeZoneCase({ cache, check }, name, { g1 = true, g2 = true } = {}) {
   const committed = JSON.parse(fs.readFileSync(path.join(HERE, "..", "..", "test", "corpus", "expected", "generated", "dates.xlsx.json"), "utf8"))
   const want = JSON.stringify(committed.sheets.map((x) => x.rows))
   if (g1) {
-    const r = await startOracle({ TZ: "Pacific/Auckland" }, ["--source", "generated", "--format", "xlsx", "--no-probe", "--jobs", "2"]).exited
-    const dir = path.join(tmp, "expected")
+    const r = await startOracle(cache, { TZ: "Pacific/Auckland" }, ["--source", "generated", "--format", "xlsx", "--no-probe", "--jobs", "2"]).exited
+    const dir = path.join(cache, "expected")
     const doc = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => !f.includes(".stream.")).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"))).find((d) => d.source === "generated" && d.path === "dates.xlsx") : null
     check(`${name}1 time zone: oracle under TZ=Pacific/Auckland gives the committed dates.xlsx rows`, r.code === 0 && !!doc && JSON.stringify(doc.sheets.map((x) => x.rows)) === want, doc ? `first value ${JSON.stringify(doc.sheets[0].rows?.[0]?.[0])}` : "no result")
   }
@@ -165,23 +177,28 @@ async function timeZoneCase(name, { g1 = true, g2 = true } = {}) {
   try {
     // a hanging child is a failed check too (ETIMEDOUT); ORACLE_SELFTEST_G2_TIMEOUT_MS is for tests
     const timeout = G2_TIMEOUT_MS
-    got = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", code], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL" }))
+    // async, so the other cases' timers and children keep running meanwhile
+    got = JSON.parse((await execFileAsync(process.execPath, ["--input-type=module", "-e", code], { env, encoding: "utf8", timeout, killSignal: "SIGKILL" })).stdout)
   } catch (err) {
+    // Async execFile puts the exit status in `code` and marks a timeout kill only with `killed`;
+    // give childErrorDetail what execFileSync would (code ETIMEDOUT on a timeout, else a signal).
+    const errCode = err?.killed && typeof err.code !== "string" ? "ETIMEDOUT" : typeof err?.code === "string" ? err.code : undefined
+    const detail = err instanceof SyntaxError ? childErrorDetail(err) : childErrorDetail({ stderr: err?.stderr, code: errCode, signal: err?.signal ?? undefined, message: err?.message })
     // a failing child (or bad output) is a failed check, not a crash of the whole selftest
-    return check(label, false, childErrorDetail(err))
+    return check(label, false, detail)
   }
   check(label, JSON.stringify(got) === want, `first value ${JSON.stringify(got[0]?.[0]?.[0])}`)
 }
 
-async function retryTimeoutCase(name) {
+async function retryTimeoutCase({ cache, check }, name) {
   const args = ["--no-probe", "--jobs", "2"]
-  const dir = path.join(tmp, "expected")
+  const dir = path.join(cache, "expected")
   const statuses = () => fs.readdirSync(dir).filter((f) => !f.includes(".stream.")).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"))).filter((d) => d.source === "hidden-rows").map((d) => d.status)
-  const r = await startOracle({}, [...args, "--timeout", "0.001"]).exited
+  const r = await startOracle(cache, {}, [...args, "--timeout", "0.001"]).exited
   const first = statuses()
   check(`${name}: a run with --timeout 0.001 times out`, r.code === 0 && first.length > 0 && first.every((s) => s === "timeout"), first.join(","))
   // startOracle passes --force; run the oracle directly without it
-  const p = spawn(process.execPath, [ORACLE, "--source", "hidden-rows", ...args], { env: { ...process.env, CORPUS_CACHE_DIR: tmp }, stdio: ["ignore", "pipe", "pipe"] })
+  const p = spawn(process.execPath, [ORACLE, "--source", "hidden-rows", ...args], { env: { ...process.env, CORPUS_CACHE_DIR: cache }, stdio: ["ignore", "pipe", "pipe"] })
   let out = ""
   p.stdout.on("data", (d) => { out += d }); p.stderr.on("data", (d) => { out += d })
   const code = await new Promise((res) => p.on("exit", (c) => res(c)))
@@ -191,12 +208,12 @@ async function retryTimeoutCase(name) {
   check(`${name}: and they are ok now`, second.length > 0 && second.every((s) => s === "ok"), second.join(","))
 }
 
-async function startupCase(name, body, args, expect) {
-  const dir = path.join(tmp, name.replace(/\W+/g, "_"))
+async function startupCase({ cache, check }, name, body, args, expect) {
+  const dir = path.join(cache, "fake-sheetjs")
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(path.join(dir, "xlsx.js"), body)
   const t0 = Date.now()
-  const o = startOracle({ SHEETJS_DIR: dir }, ["--no-probe", "--jobs", "2", ...args])
+  const o = startOracle(cache, { SHEETJS_DIR: dir }, ["--no-probe", "--jobs", "2", ...args])
   const killer = setTimeout(() => o.p.kill("SIGKILL"), 60_000)
   const r = await o.exited
   clearTimeout(killer)
@@ -233,28 +250,31 @@ const wanted = (letter) => !ONLY || ONLY.has(letter)
 // Same convention as the vitest oracle (test/oracle/sheetjs.ts): with REQUIRE_ORACLE=1 (CI) a
 // missing SheetJS fails the checks that need it instead of skipping them.
 const REQUIRE_ORACLE = process.env.REQUIRE_ORACLE === "1"
-const missingSheetJS = (name) => REQUIRE_ORACLE
-  ? check(name, false, `REQUIRE_ORACLE=1 but SheetJS is missing at ${SHEETJS_ENTRY} (set SHEETJS_DIR)`)
-  : skip(name, `needs SheetJS at ${SHEETJS_ENTRY} (set SHEETJS_DIR)`)
-const needSheetJS = async (letter, name, fn) => {
-  if (!wanted(letter)) return
-  if (haveSheetJS) await fn()
-  else missingSheetJS(name)
-}
+const missingSheetJS = (report, name) => REQUIRE_ORACLE
+  ? report.check(name, false, `REQUIRE_ORACLE=1 but SheetJS is missing at ${SHEETJS_ENTRY} (set SHEETJS_DIR)`)
+  : report.skip(name, `needs SheetJS at ${SHEETJS_ENTRY} (set SHEETJS_DIR)`)
+// One entry per case: [selected, needs SheetJS, label for a skip, run(report)].
+const g1 = wanted("G") || wanted("G1"), g2 = wanted("G") || wanted("G2")
+const cases = [
+  [wanted("A"), true, "A parent SIGKILL", (r) => killCase(r, "A parent SIGKILL", "SIGKILL")],
+  [wanted("B"), true, "B parent SIGTERM", (r) => killCase(r, "B parent SIGTERM", "SIGTERM")],
+  [wanted("C"), false, "C", (r) => startupCase(r, "C throwing xlsx.js", 'throw new Error("boom from fake xlsx.js")\n', [], "boom from fake xlsx.js")],
+  // The fake never says ready, so a short ready timeout tests the same abort as a long one.
+  [wanted("D"), false, "D", (r) => startupCase(r, "D hanging xlsx.js", "for (;;) {}\n", ["--ready-timeout", "0.5"], "no ready within 0.5s")],
+  [wanted("E"), true, "E tooBig results", (r) => tooBigCase(r, "E tooBig results")],
+  [wanted("F"), true, "F MAX_BYTES counts bytes", (r) => maxBytesCase(r, "F MAX_BYTES counts bytes")],
+  [g1 || g2, true, "G time zone", (r) => timeZoneCase(r, "G", { g1, g2 })],
+  [wanted("H"), true, "H timeout retried", (r) => retryTimeoutCase(r, "H timeout retried")]
+]
 try {
-  execFileSync(process.execPath, [MANIFEST], { env: { ...process.env, CORPUS_CACHE_DIR: tmp }, stdio: "ignore" })
-  await needSheetJS("A", "A parent SIGKILL", () => killCase("A parent SIGKILL", "SIGKILL"))
-  await needSheetJS("B", "B parent SIGTERM", () => killCase("B parent SIGTERM", "SIGTERM"))
-  if (wanted("C")) await startupCase("C throwing xlsx.js", 'throw new Error("boom from fake xlsx.js")\n', [], "boom from fake xlsx.js")
-  if (wanted("D")) await startupCase("D hanging xlsx.js", "for (;;) {}\n", ["--ready-timeout", "2"], "no ready within 2s")
-  await needSheetJS("E", "E tooBig results", () => tooBigCase("E tooBig results"))
-  await needSheetJS("F", "F MAX_BYTES counts bytes", () => maxBytesCase("F MAX_BYTES counts bytes"))
-  const g1 = wanted("G") || wanted("G1"), g2 = wanted("G") || wanted("G2")
-  if (g1 || g2) {
-    if (haveSheetJS) await timeZoneCase("G", { g1, g2 })
-    else missingSheetJS("G time zone")
-  }
-  await needSheetJS("H", "H timeout retried", () => retryTimeoutCase("H timeout retried"))
+  const reports = await Promise.all(cases.filter(([on]) => on).map(async ([, needs, label, run]) => {
+    const report = newReport(label)
+    if (needs && !haveSheetJS) { missingSheetJS(report, label); return report }
+    execFileSync(process.execPath, [MANIFEST], { env: { ...process.env, CORPUS_CACHE_DIR: report.cache }, stdio: "ignore" })
+    await run(report)
+    return report
+  }))
+  for (const r of reports) for (const line of r.lines) console.log(line)
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true })
 }
