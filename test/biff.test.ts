@@ -496,6 +496,14 @@ describe("biff record cursor", () => {
     }
   })
 
+  it("decodes 8-bit characters past the most arguments one call can take, a step at a time", () => {
+    // String.fromCharCode.apply with this many arguments at once overflows the stack
+    const bytes = new Uint8Array(1 << 20).map((_, k) => (k * 13) & 0xFF)
+    const out = compressed(bytes)
+    expect(out.length).toBe(bytes.length)
+    for (const k of [0, STEP - 1, STEP, 3 * STEP + 5, bytes.length - 1]) expect(out.charCodeAt(k)).toBe(bytes[k])
+  })
+
   it("has() looks ahead across CONTINUEs without moving; reads then go on from where they were", () => {
     const r = cursorOf([new Uint8Array([1, 2]), new Uint8Array([]), new Uint8Array([3]), new Uint8Array([4, 5, 6])])
     expect(r.u8()).toBe(1)
