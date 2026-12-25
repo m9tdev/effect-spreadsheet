@@ -329,6 +329,35 @@ export const isName = (s: string): boolean => {
   return true
 }
 
+/** The value of a hex digit's character code, or -1. */
+const hexValue = (c: number): number => {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30
+  const l = c | 0x20
+  return l >= 0x61 && l <= 0x66 ? l - 0x57 : -1
+}
+
+/**
+ * The code of the character reference whose text after `&#` is
+ * `raw[from, to)`: `x` or `X` and hex digits, or decimal digits; -1 when
+ * another character is in it. Leading zeros count for nothing
+ * (`&#00000065;` is "A"), no digits give 0, and a long number grows past
+ * U+10FFFF (to Infinity at worst), so the caller's range check rejects all
+ * three.
+ */
+const characterReference = (raw: string, from: number, to: number): number => {
+  const x = raw.charCodeAt(from)
+  const hex = x === 0x78 || x === 0x58
+  let code = 0
+  // progress: p increases up to to
+  for (let p = hex ? from + 1 : from; p < to; p++) {
+    const c = raw.charCodeAt(p)
+    const d = hex ? hexValue(c) : c >= 0x30 && c <= 0x39 ? c - 0x30 : -1
+    if (d < 0) return -1
+    code = code * (hex ? 16 : 10) + d
+  }
+  return code
+}
+
 export class XmlTokenizer implements XmlElement {
   /** Characters examined in the current piece (each input character a bounded number of times). */
   private work = 0
@@ -1048,25 +1077,21 @@ export class XmlTokenizer implements XmlElement {
       // (linear: on success the scan continues after ';', on failure it stops)
       const semi = raw.indexOf(";", amp + 1)
       if (semi < 0) return this.malformed("bad entity reference", offset)
-      const name = raw.slice(amp + 1, semi)
+      const length = semi - amp - 1
+      const first = raw.charCodeAt(amp + 1)
       let ch: string | undefined
-      if (name === "lt") ch = "<"
-      else if (name === "gt") ch = ">"
-      else if (name === "amp") ch = "&"
-      else if (name === "quot") ch = "\""
-      else if (name === "apos") ch = "'"
-      else if (name.charCodeAt(0) === 0x23) {
-        const hex = name.charCodeAt(1) === 0x78 || name.charCodeAt(1) === 0x58
-        // leading zeros are allowed in any number (&#00000065; is "A")
-        const digits = name.slice(hex ? 2 : 1).replace(/^0+(?=.)/, "")
-        const valid = hex ? /^[0-9A-Fa-f]{1,6}$/.test(digits) : /^[0-9]{1,7}$/.test(digits)
-        const code = valid ? Number.parseInt(digits, hex ? 16 : 10) : -1
+      if (length === 2 && raw.charCodeAt(amp + 2) === 0x74) ch = first === 0x6C ? "<" : first === 0x67 ? ">" : undefined
+      else if (length === 3 && first === 0x61 && raw.charCodeAt(amp + 2) === 0x6D && raw.charCodeAt(amp + 3) === 0x70) ch = "&"
+      else if (length === 4 && raw.startsWith("quot", amp + 1)) ch = "\""
+      else if (length === 4 && raw.startsWith("apos", amp + 1)) ch = "'"
+      else if (first === 0x23) {
+        const code = characterReference(raw, amp + 2, semi)
         if (
           code === 0x9 || code === 0xA || code === 0xD || (code >= 0x20 && code <= 0xD7FF) ||
           (code >= 0xE000 && code <= 0xFFFD) || (code >= 0x10000 && code <= 0x10FFFF)
         ) ch = String.fromCodePoint(code)
       }
-      if (ch === undefined) return this.malformed(`unknown or invalid entity &${name.slice(0, 12)};`, offset)
+      if (ch === undefined) return this.malformed(`unknown or invalid entity &${raw.slice(amp + 1, Math.min(semi, amp + 13))};`, offset)
       parts.push(raw.slice(from, amp), ch)
       from = semi + 1
       amp = raw.indexOf("&", from)
