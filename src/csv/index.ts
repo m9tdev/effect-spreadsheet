@@ -34,6 +34,7 @@ import { csvOptions } from "../internal/csv/options.ts"
 import { readCsvWorkbook, toStream } from "../internal/csv/read.ts"
 import { rowsFromByteStream } from "../internal/csv/reader.ts"
 import { accept, resolveLimits } from "../internal/input.ts"
+import { boundedRows } from "../internal/rowChunks.ts"
 import { type SpreadsheetError } from "../SpreadsheetError.ts"
 import * as SpreadsheetLimits from "../SpreadsheetLimits.ts"
 import * as Workbook from "../Workbook.ts"
@@ -84,7 +85,8 @@ export interface ReadOptions {
 /**
  * Streams the rows of delimited text. A `Uint8Array` is read in 64 KiB
  * pieces; a byte stream may be chunked anyhow (chunk boundaries may split
- * characters, quotes or CRLF). The stream is re-runnable when the input is.
+ * characters, quotes or CRLF). Rows come in bounded chunks, as from
+ * `Workbook.rows`. The stream is re-runnable when the input is.
  *
  * @since 0.1.0
  * @category readers
@@ -111,7 +113,7 @@ export function rows<E, R>(
       // the delimiter, then the encoding, as for `read`, before any input is read
       const checked = csvOptions(options)
       if (Result.isFailure(checked)) return Stream.fail(checked.failure)
-      return rowsFromByteStream(toStream(input), checked.success, limits)
+      return boundedRows(rowsFromByteStream(toStream(input), checked.success, limits))
     })
   )
 }
