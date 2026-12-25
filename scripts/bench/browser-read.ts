@@ -18,8 +18,8 @@
  *   BENCH_TOOLS=~/bench-tools node scripts/bench/browser-read.ts [options] FILE...
  * Options:
  *   --browsers chromium,firefox   (default chromium,firefox; "node" reads in this
- *                                 process with the page's own code, for variants
- *                                 without a shim or patches)
+ *                                 process with the page's own code, for variants of
+ *                                 this checkout without a shim or patches)
  *   --variants this,shim          (default this; see `variants` below)
  *   --base DIR                    adds the variant "main": the page bundled from the
  *                                 checkout in DIR (this page is copied there first)
@@ -281,8 +281,10 @@ type PageGlobals = {
 for (const browserName of browsers) {
   // "node" runs the page's own read in this process, so Node reads exactly as the pages do
   const inNode = browserName === "node"
-  if (inNode && variantNames.some((name) => variants[name]!.shim === true || variants[name]!.patches !== undefined)) {
-    throw new Error("node runs only variants without a shim or patches")
+  // another checkout brings its own copy of Effect: two copies in one process slow each other down, so
+  // compare checkouts in Node with read-file.ts --tree (one fresh process per read) instead
+  if (inNode && variantNames.some((name) => variants[name]!.shim === true || variants[name]!.patches !== undefined || variants[name]!.root !== undefined)) {
+    throw new Error("node runs only variants of this checkout without a shim or patches (compare checkouts with read-file.ts --tree)")
   }
   const type = playwright[browserName]
   if (type === undefined && !inNode) throw new Error(`unknown browser ${browserName}`)
