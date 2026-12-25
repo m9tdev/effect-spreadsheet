@@ -178,15 +178,6 @@ describe("format detection", () => {
 })
 
 describe("Spreadsheet.read dispatch", () => {
-  it.effect("unimplemented formats fail with UnsupportedFormat naming the format", () =>
-    Effect.gen(function*() {
-      for (const [bytes, format] of [[CFB, "cfb"], [enc("%PDF-1.4"), "pdf"]] as const) {
-        const error = yield* Effect.flip(Spreadsheet.read(bytes))
-        assert.strictEqual(error._tag, "UnsupportedFormat")
-        if (error._tag === "UnsupportedFormat") assert.strictEqual(error.format, format)
-      }
-    }))
-
   // one small input per detected format without a reader, with the reason reading it fails with
   const unreadable = [
     ["ods", makeZip([{ name: "mimetype", data: enc("application/vnd.oasis.opendocument.spreadsheet") }]), "ODS reading is not implemented"],
