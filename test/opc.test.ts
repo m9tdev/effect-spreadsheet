@@ -1,6 +1,7 @@
-import { Effect, Exit, Stream } from "effect"
+import { Deferred, Effect, Exit, Fiber, Stream } from "effect"
 import * as Result from "effect/Result"
 import { describe, expect, it } from "vitest"
+import { SLICE_BYTES } from "../src/internal/bytes.ts"
 import { packageRels, partRels, resolveName } from "../src/internal/opc.ts"
 import { open } from "../src/internal/zip/archive.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
@@ -8,7 +9,11 @@ import * as Workbook from "../src/Workbook.ts"
 import * as Xlsb from "../src/xlsb/index.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
 import { relsXml, type TestPackage, type TestRel, worksheet, xlsbPackage, xlsxPackage } from "./helpers/opc.ts"
-import { failureOf } from "./helpers/run.ts"
+import { counter, counters, metered } from "./helpers/meter.ts"
+import { failureOf, toAoa } from "./helpers/run.ts"
+import * as B from "./helpers/xlsb.ts"
+import { xlsb } from "./helpers/xlsb.ts"
+import { xlsx } from "./helpers/xlsx.ts"
 import { buildZip } from "./helpers/zip.ts"
 
 const limits = SpreadsheetLimits.defaults
@@ -298,7 +303,7 @@ describe("xlsb: external books by relationship target", () => {
     expect(wb.definedNames.map((n) => n.formula)).toEqual(["[1]Rates!$A$1", "[2]Prices!$A$1", "[3]Rates!$A$1"])
   })
 
-  it("reads the shared strings and styles before the external link parts, so a broken one of each fails with the strings", async () => {
+  it("reads the external link parts at open and the shared strings only with the rows, so a broken one of each fails the open with the link", async () => {
     const B = await import("./helpers/xlsb.ts")
     // a sheet list that says one name follows, and ends
     const brokenLink = B.record(0x167, B.u32(1))
@@ -321,8 +326,92 @@ describe("xlsb: external books by relationship target", () => {
     })
     expect(failureOf(await Effect.runPromiseExit(Xlsb.read(bytes)))).toMatchObject({
       _tag: "MalformedFile",
-      reason: "truncated shared string",
-      part: "xl/sharedStrings.bin"
+      reason: "truncated external sheet list",
+      part: "xl/externalLinks/externalLink1.bin"
     })
   })
+})
+
+describe("package: the shared strings are read with the first rows", () => {
+  /** Two sheets of one cell each: sheet 1 holds shared string 0, sheet 2 shared string `last`. */
+  const book = (format: "xlsx" | "xlsb", strings: { readonly list: ReadonlyArray<string> } | { readonly broken: true }, last = 0) =>
+    format === "xlsx"
+      ? xlsx({
+        sheets: [
+          { name: "A", data: `<row r="1"><c r="A1" t="s"><v>0</v></c></row>` },
+          { name: "B", data: `<row r="1"><c r="A1" t="s"><v>${last}</v></c></row>` }
+        ],
+        ...("broken" in strings ? { sharedStringsXml: `<sst xmlns="x"><si><t>a<si><t>b</t></si></t></si></sst>` } : { sharedStrings: strings.list })
+      })
+      : xlsb({
+        sheets: [
+          { name: "A", part: B.sheetBin([B.rowHdr(0), B.isst(0, 0)]) },
+          { name: "B", part: B.sheetBin([B.rowHdr(0), B.isst(0, last)]) }
+        ],
+        ...("broken" in strings ? { stringsPart: B.concat([B.beginSst(1), B.record(0x13, [0])]) } : { strings: strings.list })
+      })
+  const readBook = (format: "xlsx" | "xlsb", bytes: Uint8Array) => (format === "xlsx" ? Xlsx.read(bytes) : Xlsb.read(bytes))
+  const values = (wb: Workbook.Workbook, sheet: number) =>
+    Effect.map(Stream.runCollect(Workbook.rows(wb, sheet)), (rows) => toAoa(Array.from(rows)))
+  const stringsPart = { xlsx: "xl/sharedStrings.xml", xlsb: "xl/sharedStrings.bin" } as const
+  const brokenReason = { xlsx: "<si> inside an <si>", xlsb: "truncated shared string" } as const
+
+  for (const format of ["xlsx", "xlsb"] as const) {
+    it(`${format}: a broken shared-strings part opens, lists and details its sheets, and fails every rows read the same way`, async () => {
+      const wb = await Effect.runPromise(readBook(format, await book(format, { broken: true })))
+      expect(wb.sheets.map((s) => s.name)).toEqual(["A", "B"])
+      const details = await Effect.runPromise(Effect.all([Workbook.sheetDetails(wb, 0), Workbook.sheetDetails(wb, 1)]))
+      expect(details).toHaveLength(2)
+      const first = failureOf(await Effect.runPromiseExit(values(wb, 0)))
+      expect(first).toMatchObject({ _tag: "MalformedFile", reason: brokenReason[format], part: stringsPart[format] })
+      // the failure is kept: later reads, of any sheet, fail with it without reading the part again
+      for (const sheet of [1, 0]) {
+        const bytes = counter("bytes")
+        expect(failureOf(await Effect.runPromiseExit(metered(bytes, values(wb, sheet))))).toEqual(first)
+        expect(bytes.total()).toBe(0)
+      }
+    })
+
+    it(`${format}: the shared strings are read once, by the first rows read, never by the open or the details`, async () => {
+      // a part well over the sheets' size, so whether it was read shows in the bytes inflated
+      const list = Array.from({ length: 20_000 }, (_, i) => `string number ${i}`)
+      const bytes = await book(format, { list }, list.length - 1)
+      const archive = Result.getOrThrow(open(bytes, limits))
+      const size = archive.find(stringsPart[format])!.uncompressedSize
+      const atOpen = counter("bytes")
+      const wb = await Effect.runPromise(metered(atOpen, Effect.tap(readBook(format, bytes), (wb) => Workbook.sheetDetails(wb, 1))))
+      expect(atOpen.total()).toBeLessThan(size)
+      const firstRows = counter("bytes")
+      expect(await Effect.runPromise(metered(firstRows, values(wb, 0)))).toEqual([["string number 0"]])
+      expect(firstRows.total()).toBeGreaterThanOrEqual(size)
+      const secondRows = counter("bytes")
+      expect(await Effect.runPromise(metered(secondRows, values(wb, 1)))).toEqual([[`string number ${list.length - 1}`]])
+      expect(secondRows.total()).toBeLessThan(size)
+    })
+
+    it(`${format}: a rows read interrupted while it reads the shared strings leaves the next read whole`, async () => {
+      // many slices of shared strings, so the interruption lands inside the part
+      const list = Array.from({ length: 40_000 }, (_, i) => `string number ${i}`)
+      const bytes = await book(format, { list }, list.length - 1)
+      const wb = await Effect.runPromise(readBook(format, bytes))
+      const size = Result.getOrThrow(open(bytes, limits)).find(stringsPart[format])!.uncompressedSize
+      expect(size).toBeGreaterThan(8 * SLICE_BYTES)
+      const inflated = await Effect.runPromise(Effect.gen(function*() {
+        const midway = Deferred.makeUnsafe<void>()
+        const read = counters("bytes", "characters", "records")
+        // the first yield after the parser took in some of the part: some strings are in
+        const meter = { ...read, turn: () => {
+          read.turn()
+          if (read.characters.total() + read.records.total() > 0) Deferred.doneUnsafe(midway, Effect.void)
+        } }
+        const fiber = yield* Effect.forkChild(metered(meter, values(wb, 1)))
+        yield* Deferred.await(midway)
+        yield* Fiber.interrupt(fiber)
+        return read.bytes.total()
+      }))
+      expect(inflated).toBeLessThan(size)
+      expect(await Effect.runPromise(values(wb, 1))).toEqual([[`string number ${list.length - 1}`]])
+      expect(await Effect.runPromise(values(wb, 0))).toEqual([["string number 0"]])
+    })
+  }
 })
