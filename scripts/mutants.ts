@@ -1,7 +1,7 @@
 /**
  * Small mutation check for a branch: makes one small change at a time
  * ("mutant") on the src/ lines this branch adds or changes against a base
- * (main by default; lines moved unchanged from the base are skipped), runs
+ * (main by default; lines this diff moves unchanged are skipped), runs
  * the tests that import the changed file, and lists every mutant that no
  * test catches. A surviving mutant is a bug the tests would let through:
  * add a test that fails with it, or say in the PR why the mutant is
@@ -21,9 +21,9 @@
  * first, since uncommitted changes are not tested.
  */
 import { execFileSync, spawn } from "node:child_process"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 const args = process.argv.slice(2)
 const flag = (name: string, fallback: string): string => {
@@ -38,23 +38,30 @@ const only = flag("--only", "")
 const here = process.cwd()
 const sh = (cwd: string, cmd: string, ...a: Array<string>) => execFileSync(cmd, a, { cwd, encoding: "utf8", maxBuffer: 1 << 28 })
 
-// Changed lines: the new-side line numbers of added lines in src/*.ts.
+// Changed lines: the new-side line numbers of added lines in src/*.ts, and
+// the text of the lines this diff removes from src/*.ts (in any file).
 const diff = sh(here, "git", "diff", "-U0", `${baseRef}...HEAD`, "--", "src")
 const changed: Array<{ file: string; line: number }> = []
+const removed = new Map<string, number>()
 let file = ""
+let oldFile = ""
 let next = 0
 for (const l of diff.split("\n")) {
-  if (l.startsWith("+++ ")) file = l.startsWith("+++ b/") ? l.slice(6) : ""
+  if (l.startsWith("--- ")) oldFile = l.startsWith("--- a/") ? l.slice(6) : ""
+  else if (l.startsWith("+++ ")) file = l.startsWith("+++ b/") ? l.slice(6) : ""
   else if (l.startsWith("@@")) next = Number(/\+(\d+)/.exec(l)![1])
+  else if (l.startsWith("-") && oldFile.endsWith(".ts")) removed.set(l.slice(1).trim(), (removed.get(l.slice(1).trim()) ?? 0) + 1)
   else if (l.startsWith("+") && file.endsWith(".ts") && (only === "" || file.includes(only))) changed.push({ file, line: next++ })
   else if (l.startsWith(" ")) next++
 }
-
-// Lines that exist as they are somewhere in the base's src/ were moved, not
-// written: mutating them tests the old tests, so they are skipped.
-const baseLines = new Set<string>()
-for (const f of sh(here, "git", "ls-tree", "-r", "--name-only", baseRef, "--", "src").split("\n")) {
-  if (f.endsWith(".ts")) for (const l of sh(here, "git", "show", `${baseRef}:${f}`).split("\n")) baseLines.add(l.trim())
+// An added line that this diff also removes, as it is, was moved, not
+// written: mutating it only tests the old tests, so it is skipped. Each
+// removed line excuses one added line, so a moved line can't hide a new copy.
+const movedHere = (text: string): boolean => {
+  const n = removed.get(text.trim()) ?? 0
+  if (n === 0) return false
+  removed.set(text.trim(), n - 1)
+  return true
 }
 
 type Mutant = { file: string; line: number; from: string; to: string; text: string }
@@ -80,10 +87,11 @@ const all: Array<Mutant> = []
 let moved = 0
 const sources = new Map<string, Array<string>>()
 for (const { file, line } of changed) {
-  if (!sources.has(file)) sources.set(file, readFileSync(join(here, file), "utf8").split("\n"))
+  // HEAD's text, the one the mutants are made in, not uncommitted edits
+  if (!sources.has(file)) sources.set(file, sh(here, "git", "show", `HEAD:${file}`).split("\n"))
   const text = sources.get(file)![line - 1] ?? ""
   if (skip.test(text)) continue
-  if (baseLines.has(text.trim())) {
+  if (movedHere(text)) {
     moved++
     continue
   }
@@ -112,7 +120,7 @@ const step = rank.size / max
 const picked = rank.size <= max
   ? ordered.slice(0, max)
   : Array.from({ length: max }, (_, i) => ordered[Math.floor(i * step)]!)
-console.log(`${changed.length} changed src lines (${moved} moved unchanged from ${baseRef}, skipped), ${all.length} candidate mutants, testing ${picked.length}`)
+console.log(`${changed.length} changed src lines (${moved} moved unchanged by this diff, skipped), ${all.length} candidate mutants, testing ${picked.length}`)
 if (args.includes("--list")) {
   for (const m of picked) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
   process.exit(0)
@@ -121,6 +129,25 @@ if (picked.length === 0) process.exit(0)
 
 const head = sh(here, "git", "rev-parse", "HEAD").trim()
 const worktrees: Array<string> = []
+// Remove the temporary worktrees and their folders on every way out:
+// normal end, early exit and Ctrl-C or SIGTERM.
+let cleaned = false
+const cleanup = () => {
+  if (cleaned) return
+  cleaned = true
+  for (const dir of worktrees) {
+    try { sh(here, "git", "worktree", "remove", "--force", dir) } catch {}
+    rmSync(dirname(dir), { recursive: true, force: true })
+  }
+  try { sh(here, "git", "worktree", "prune") } catch {}
+}
+process.on("exit", cleanup)
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    cleanup()
+    process.exit(130)
+  })
+}
 // the tests that import the mutated file, directly or not
 const vitest = (cwd: string, srcFile: string): Promise<"pass" | "fail" | "timeout"> =>
   new Promise((done) => {
@@ -139,9 +166,9 @@ try {
   // progress: i up to jobs
   for (let i = 0; i < Math.min(jobs, picked.length); i++) {
     const dir = join(mkdtempSync(join(tmpdir(), "mutants-")), "wt")
+    worktrees.push(dir)
     sh(here, "git", "worktree", "add", "--detach", dir, head)
     sh(dir, "pnpm", "install", "--frozen-lockfile", "--offline", "--silent")
-    worktrees.push(dir)
   }
   const survivors: Array<Mutant> = []
   let index = 0
@@ -163,12 +190,13 @@ try {
   const sanity = await vitest(worktrees[0]!, picked[0]!.file)
   if (sanity !== "pass") {
     console.error(`the tests for ${picked[0]!.file} do not pass on HEAD without mutants (${sanity}); fix that first`)
-    process.exit(2)
+    process.exitCode = 2
+  } else {
+    await Promise.all(worktrees.map(worker))
+    console.log(`\n${survivors.length} of ${picked.length} mutants survived`)
+    for (const m of survivors) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
+    process.exitCode = survivors.length > 0 ? 1 : 0
   }
-  await Promise.all(worktrees.map(worker))
-  console.log(`\n${survivors.length} of ${picked.length} mutants survived`)
-  for (const m of survivors) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
-  process.exitCode = survivors.length > 0 ? 1 : 0
 } finally {
-  for (const dir of worktrees) sh(here, "git", "worktree", "remove", "--force", dir)
+  cleanup()
 }
