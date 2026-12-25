@@ -1,6 +1,6 @@
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
-import { compressed, readRichString, RecordCursor, STEP } from "../src/internal/biff/cursor.ts"
+import { compressed, readRichString, RecordCursor, WIDEN } from "../src/internal/biff/cursor.ts"
 import { type BiffRecord, CONTINUE, Embedded, RecordReader, readBof, SubstreamReader } from "../src/internal/biff/records.ts"
 import type { StringRead } from "../src/internal/binary/layout.ts"
 import { MalformedFile } from "../src/SpreadsheetError.ts"
@@ -479,14 +479,20 @@ describe("biff record cursor", () => {
   })
 
   it("every byte is its own code unit in short and long runs of 8-bit characters, either side of a CONTINUE", () => {
-    // runs shorter than, at and past one decoding step; each starts at a
-    // different byte, so every byte value lands in each
-    const lengths = [1, 300, STEP - 1, STEP, STEP + 1]
+    // runs either side of the length where decoding switches to widening,
+    // and a whole record's worth; each starts at a different byte, so every
+    // byte value lands in each
+    const lengths = [1, WIDEN - 1, WIDEN, WIDEN + 1, 8221]
     const run = (length: number, from: number) => Array.from({ length }, (_, k) => (from + k * 7) & 0xFF)
     const text = (bytes: ReadonlyArray<number>) => bytes.map((b) => String.fromCharCode(b)).join("")
     for (const [n, length] of lengths.entries()) {
       const bytes = run(length, n * 31)
       expect(compressed(new Uint8Array(bytes))).toBe(text(bytes))
+      // alone in its segment, and inside one between two other strings
+      const one = cursorOf([new Uint8Array([length & 0xFF, length >> 8, 0, ...bytes])])
+      expect(textOf(readRichString(one, 20000))).toBe(text(bytes))
+      const between = cursorOf([new Uint8Array([1, 0, 0, 0x78, length & 0xFF, length >> 8, 0, ...bytes, 1, 0, 0, 0x79])])
+      expect([0, 1, 2].map(() => textOf(readRichString(between, 20000)))).toEqual(["x", text(bytes), "y"])
       for (const [m, rest] of lengths.entries()) {
         const more = run(rest, m * 17)
         const all = [...bytes, ...more]
@@ -496,12 +502,36 @@ describe("biff record cursor", () => {
     }
   })
 
-  it("decodes 8-bit characters past the most arguments one call can take, a step at a time", () => {
-    // String.fromCharCode.apply with this many arguments at once overflows the stack
+  it("decodes a run of 8-bit characters far longer than one record", () => {
     const bytes = new Uint8Array(1 << 20).map((_, k) => (k * 13) & 0xFF)
     const out = compressed(bytes)
     expect(out.length).toBe(bytes.length)
-    for (const k of [0, STEP - 1, STEP, 3 * STEP + 5, bytes.length - 1]) expect(out.charCodeAt(k)).toBe(bytes[k])
+    for (const k of [0, WIDEN - 1, WIDEN, 8192, 3 * 8192 + 5, bytes.length - 1]) expect(out.charCodeAt(k)).toBe(bytes[k])
+  })
+
+  it("strings inside one segment end where their count says, whatever the next string starts with", () => {
+    // 16-bit: a pair inside the string; a lead ending one string and a trail
+    // starting the next are two lone surrogates, not a pair
+    const r = cursorOf([new Uint8Array([
+      3, 0, 1, ...units(A, LEAD, TRAIL),
+      2, 0, 1, ...units(B, LEAD),
+      2, 0, 1, ...units(TRAIL, A),
+      2, 0, 0, 0xE9, 0xFF
+    ])])
+    expect([0, 1, 2, 3].map(() => textOf(readRichString(r, 100)))).toEqual(["a\u{1F600}", "b\uFFFD", "\uFFFDa", "\u00E9\u00FF"])
+    expect(r.has(1)).toBe(false)
+    // a string that ends its segment exactly; the next starts after the boundary with no option byte
+    const s = cursorOf([new Uint8Array([2, 0, 1, ...units(A, B)]), new Uint8Array([1, 0, 0, 0x7A])])
+    expect([textOf(readRichString(s, 100)), textOf(readRichString(s, 100))]).toEqual(["ab", "z"])
+    // passed over without decoding, the same bytes are consumed
+    const t = cursorOf([new Uint8Array([2, 0, 1, ...units(A, B), 1, 0, 0, 0x7A])])
+    expect([readRichString(t, 100, false), textOf(readRichString(t, 100))]).toEqual([{ _tag: "Ok", value: "", end: 7 }, "z"])
+  })
+
+  it("16-bit characters whose count would fit in a segment's bytes, but not their two bytes each, go on in the next", () => {
+    // 4 characters with 5 bytes left: the first two here, the rest after the boundary
+    expect(read([[4, 0, 1, ...units(A, B), 0x63], [1, ...units(0x64, 0x65)]])).toEqual({ _tag: "Truncated" })
+    expect(read([[4, 0, 1, ...units(A, B)], [1, ...units(0x63, 0x64)]])).toBe("abcd")
   })
 
   it("has() looks ahead across CONTINUEs without moving; reads then go on from where they were", () => {
