@@ -129,12 +129,16 @@ if (picked.length === 0) process.exit(0)
 
 const head = sh(here, "git", "rev-parse", "HEAD").trim()
 const worktrees: Array<string> = []
-// Remove the temporary worktrees and their folders on every way out:
-// normal end, early exit and Ctrl-C or SIGTERM.
+const running = new Set<number>()
+// Stop the test runs and remove the temporary worktrees and their folders
+// on every way out: normal end, early exit, and Ctrl-C or SIGTERM.
 let cleaned = false
 const cleanup = () => {
   if (cleaned) return
   cleaned = true
+  for (const pid of running) {
+    try { process.kill(-pid, "SIGKILL") } catch {}
+  }
   for (const dir of worktrees) {
     try { sh(here, "git", "worktree", "remove", "--force", dir) } catch {}
     rmSync(dirname(dir), { recursive: true, force: true })
@@ -152,11 +156,13 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 const vitest = (cwd: string, srcFile: string): Promise<"pass" | "fail" | "timeout"> =>
   new Promise((done) => {
     const child = spawn("pnpm", ["exec", "vitest", "related", "--run", "--bail=1", "--reporter=dot", "--passWithNoTests", srcFile], { cwd, stdio: "ignore", detached: true })
+    running.add(child.pid!)
     const timer = setTimeout(() => {
       try { process.kill(-child.pid!, "SIGKILL") } catch {}
       done("timeout")
     }, timeoutS * 1000)
     child.on("exit", (code) => {
+      running.delete(child.pid!)
       clearTimeout(timer)
       done(code === 0 ? "pass" : "fail")
     })
