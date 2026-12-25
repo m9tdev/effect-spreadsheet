@@ -1,6 +1,6 @@
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
-import { readRichString, RecordCursor } from "../src/internal/biff/cursor.ts"
+import { compressed, readRichString, RecordCursor, STEP } from "../src/internal/biff/cursor.ts"
 import { type BiffRecord, CONTINUE, Embedded, RecordReader, readBof, SubstreamReader } from "../src/internal/biff/records.ts"
 import type { StringRead } from "../src/internal/binary/layout.ts"
 import { MalformedFile } from "../src/SpreadsheetError.ts"
@@ -476,6 +476,24 @@ describe("biff record cursor", () => {
   it("8-bit characters are code units: 0x80-0x9F are C1 controls, not windows-1252", () => {
     const r = cursorOf([new Uint8Array([3, 0, 0, 0x80, 0x93, 0x9F])])
     expect(textOf(readRichString(r, 100))).toBe("\u0080\u0093\u009F")
+  })
+
+  it("every byte is its own code unit in short and long runs of 8-bit characters, either side of a CONTINUE", () => {
+    // runs shorter than, at and past one decoding step; each starts at a
+    // different byte, so every byte value lands in each
+    const lengths = [1, 300, STEP - 1, STEP, STEP + 1]
+    const run = (length: number, from: number) => Array.from({ length }, (_, k) => (from + k * 7) & 0xFF)
+    const text = (bytes: ReadonlyArray<number>) => bytes.map((b) => String.fromCharCode(b)).join("")
+    for (const [n, length] of lengths.entries()) {
+      const bytes = run(length, n * 31)
+      expect(compressed(new Uint8Array(bytes))).toBe(text(bytes))
+      for (const [m, rest] of lengths.entries()) {
+        const more = run(rest, m * 17)
+        const all = [...bytes, ...more]
+        const r = cursorOf([new Uint8Array([all.length & 0xFF, all.length >> 8, 0, ...bytes]), new Uint8Array([0, ...more])])
+        expect(textOf(readRichString(r, 20000))).toBe(text(all))
+      }
+    }
   })
 
   it("has() looks ahead across CONTINUEs without moving; reads then go on from where they were", () => {
