@@ -38,6 +38,9 @@ describe("xlsx: kept strings are copies of the part's text", () => {
     // a 12-character value is no view: it neither counts nor needs a copy
     expect(worthCopying([short, view], 27)).toBe(true)
     expect(worthCopying([short, view], 26)).toBe(false)
+    // the views' lengths add up
+    expect(worthCopying([view, view], 53)).toBe(true)
+    expect(worthCopying([view, view], 52)).toBe(false)
     expect(worthCopying([short, short], 1000)).toBe(false)
     expect(worthCopying([], 1000)).toBe(false)
     // the end of a part has no piece length: its values are always copied
