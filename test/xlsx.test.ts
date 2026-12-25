@@ -119,6 +119,19 @@ describe("number formats and serial dates", () => {
     const dateFormat: NumberFormat = { code: "yyyy-mm-dd", date: true }
     expect(numberCell(0, 2958465.999999999, dateFormat, false)).toMatchObject({ _tag: "Number", value: 2958465.999999999 })
   })
+
+  it("a number cell without metadata has the same keys, in the same order, as one built by the constructors", () => {
+    const entries = (cell: Cell.Cell) => Object.entries(cell)
+    const dateFormat: NumberFormat = { code: "yyyy-mm-dd", date: true }
+    const plainFormat: NumberFormat = { code: "0.00", date: false }
+    const day = new Date("2023-03-15T00:00:00.000Z")
+    expect(entries(numberCell(2, 1.5, undefined, false))).toEqual(entries(Cell.number(2, 1.5)))
+    expect(entries(numberCell(2, -0, plainFormat, false))).toEqual(entries(Cell.number(2, 0, { numFmt: "0.00" })))
+    expect(entries(numberCell(2, 45000, dateFormat, false))).toEqual(entries(Cell.date(2, day, { numFmt: "yyyy-mm-dd" })))
+    expect(entries(numberCell(2, 45000, { code: undefined, date: true }, false))).toEqual(entries(Cell.date(2, day)))
+    expect(entries(numberCell(2, NaN, plainFormat, false))).toEqual(entries(Cell.error(2, "#NUM!", { numFmt: "0.00" })))
+    expect(entries(numberCell(2, Infinity, undefined, false))).toEqual(entries(Cell.error(2, "#NUM!")))
+  })
 })
 
 describe("references and part names", () => {
