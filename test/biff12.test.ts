@@ -82,6 +82,66 @@ describe("biff12 records", () => {
     )
   })
 
+  it("records kept past the next one keep their own type, offset and bytes, without a copy", () => {
+    // chunk ends fall right after a header, right after a body, and inside a body
+    const parts = [record(0x9C, [1, 2, 3]), record(0x0417, [4, 5]), record(0, []), record(5, [6, 7, 8, 9]), record(0x13, [10])]
+    const bytes = concat(parts)
+    const cuts = [3, 6, 10, 13, 15, 17]
+    const splitter = new RecordSplitter("t.bin", MAX)
+    const kept: Array<Biff12Record> = []
+    let from = 0
+    for (const cut of [...cuts, bytes.length]) {
+      expect(splitter.feed(bytes.subarray(from, cut), (r) => {
+        kept.push(r)
+        return undefined
+      })).toBeUndefined()
+      from = cut
+    }
+    expect(splitter.end()).toBeUndefined()
+    expect(kept.map((r) => [r.type, r.offset, Array.from(r.data), r.end - r.start])).toEqual([
+      [0x9C, 0, [1, 2, 3], 3],
+      [0x0417, 6, [4, 5], 2],
+      [0, 11, [], 0],
+      [5, 13, [6, 7, 8, 9], 4],
+      [0x13, 19, [10], 1]
+    ])
+    // each record's range is its data, read in place by a fixed layout too
+    const reader = new FixedReader()
+    for (const r of kept) {
+      expect(Array.from(r.bytes.subarray(r.start, r.end))).toEqual(Array.from(r.data))
+      if (r.end > r.start) expect(reader.fixedIn(r, r.end - r.start)!.u8(r.end - r.start - 1)).toBe(r.data[r.data.length - 1])
+      expect(reader.fixedIn(r, r.end - r.start + 1)).toBeUndefined()
+    }
+  })
+
+  it("any records cut into chunks anywhere and kept without a copy read as when the part is one chunk", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.record({ type: fc.integer({ min: 0, max: 0x3FFF }), data: fc.uint8Array({ maxLength: 40 }) }), { maxLength: 12 }),
+        fc.array(fc.nat(), { maxLength: 10 }),
+        (records, raw) => {
+          const bytes = concat(records.map((r) => record(r.type, r.data)))
+          const splitter = new RecordSplitter("t.bin", MAX)
+          const kept: Array<Biff12Record> = []
+          const points = [...new Set(raw.map((c) => c % (bytes.length + 1)))].sort((a, b) => a - b)
+          let from = 0
+          for (const cut of [...points, bytes.length]) {
+            expect(splitter.feed(bytes.subarray(from, cut), (r) => {
+              kept.push(r)
+              return undefined
+            })).toBeUndefined()
+            from = cut
+          }
+          expect(splitter.end()).toBeUndefined()
+          expect(kept.map((r) => [r.type, Array.from(r.data), r.end - r.start])).toEqual(records.map((r) => [r.type, Array.from(r.data), r.data.length]))
+          const fixed = new FixedReader()
+          expect(kept.map((r) => r.data.length === 0 ? -1 : fixed.fixedIn(r, 1)!.u8(0))).toEqual(records.map((r) => r.data.length === 0 ? -1 : r.data[0]))
+        }
+      ),
+      { numRuns: 300 }
+    )
+  })
+
   it("a record inside one chunk is a view of it, not a copy", () => {
     const chunk = record(7, [1, 2, 3, 4])
     let seen: Uint8Array | undefined
@@ -236,7 +296,18 @@ describe("fixed record layouts", () => {
     expect(reader.fixed(data, data.length + 1)).toBeUndefined()
     const f = reader.fixed(data, data.length)!
     expect([f.u32(0), f.i32(0), f.f64(4), f.u16(12), f.u8(14)]).toEqual([0xFFFFFFFE, -2, -2.5, 0x1234, 0x7F])
-    expect(reader.fixed(new Uint8Array(0), 0)?.data.length).toBe(0)
+    expect(reader.fixed(new Uint8Array(0), 0)).toBeDefined()
+  })
+
+  it("reads a record in place in a larger buffer, at the record's own offsets, and checks its length, not the buffer's", () => {
+    const buffer = new Uint8Array([9, 9, 9, ...f64(1e300), ...u32(7), 0x34, 0x12, 9, 9])
+    const reader = new FixedReader()
+    const at = { bytes: buffer, start: 3, end: 17, data: buffer.subarray(3, 17) }
+    const f = reader.fixedIn(at, 14)!
+    expect([f.f64(0), f.u32(8), f.i32(8), f.u16(12), f.u8(12)]).toEqual([1e300, 7, 7, 0x1234, 0x34])
+    expect(reader.fixedIn(at, 15)).toBeUndefined()
+    // after a read in place, a plain view reads from its own start again
+    expect(reader.fixed(buffer.subarray(15), 2)!.u16(0)).toBe(0x1234)
   })
 
   it("reads a record's own bytes when it is a view inside a larger buffer", () => {
