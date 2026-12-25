@@ -186,6 +186,19 @@ export class RecordCursor {
   }
 
   /**
+   * Where `count` characters, 16-bit when `highByte`, read next would be:
+   * their offset in the bytes when they are one run in the current segment
+   * with no option byte before them (as `chars` reads them then: one
+   * slice), else -1. Moves nothing.
+   */
+  runAt(count: number, highByte: boolean): number {
+    // a read ends inside its last segment (each takes at least one byte of
+    // it), so a cursor before its segment's end is past the segment's
+    // start: no option byte comes first
+    return this.at < this.segmentEnd && this.at + count * (highByte ? 2 : 1) <= this.segmentEnd ? this.at : -1
+  }
+
+  /**
    * Reads `count` characters, 16-bit when `highByte`, else 8-bit (Latin-1);
    * at each segment boundary inside the string, a new option byte gives
    * the width of the rest. `Truncated` if the segments end first, or end
@@ -255,6 +268,13 @@ export class RecordCursor {
   }
 }
 
+/** Where a string's characters are (see `readRichString`): `at` -1 when they aren't one run. */
+export interface CharsRun {
+  at: number
+  count: number
+  wide: boolean
+}
+
 /**
  * Reads an XLUnicodeRichExtendedString (an SST entry): character count,
  * option flags, optional rich-text run count and phonetic block size, the
@@ -268,9 +288,10 @@ export class RecordCursor {
  * next read would start in the middle of a string.
  *
  * With `decode` false, the string is checked the same way and passed over
- * without decoding its characters (the text is "").
+ * without decoding its characters (the text is ""). With `run`, where its
+ * characters are is noted there (`RecordCursor.runAt`) before they are read.
  */
-export const readRichString = (reader: RecordCursor, maxLength: number, decode = true): StringRead => {
+export const readRichString = (reader: RecordCursor, maxLength: number, decode = true, run?: CharsRun): StringRead => {
   // cch u16, flags u8, then cRun u16 and cbExtRst u32 when the flags say so
   if (!reader.has(3)) return TRUNCATED
   const count = reader.u16()
@@ -281,7 +302,13 @@ export const readRichString = (reader: RecordCursor, maxLength: number, decode =
   const runs = rich ? reader.u16() : 0
   const extSize = ext ? reader.u32() : 0
   if (count > maxLength) return tooLongString(count)
-  const text = reader.chars(count, (flags & 0x01) !== 0, decode)
+  const wide = (flags & 0x01) !== 0
+  if (run !== undefined) {
+    run.at = reader.runAt(count, wide)
+    run.count = count
+    run.wide = wide
+  }
+  const text = reader.chars(count, wide, decode)
   if (text._tag !== "Ok") return text
   if (!reader.skip(runs * 4) || !reader.skip(extSize)) return TRUNCATED
   return ok(text.value, reader.consumed())

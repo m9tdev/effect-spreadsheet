@@ -218,7 +218,7 @@ describe("xls sheet: formula string results", () => {
     const limits = SpreadsheetLimits.defaults
     const exit = await Effect.runPromise(Effect.exit(Effect.gen(function*() {
       const globals = yield* readGlobals(stream, limits)
-      return yield* Stream.runCollect(sheetRows({ stream, offset: sheetS, end: continued, part: "sheet", globals, limits }))
+      return yield* Stream.runCollect(sheetRows({ stream, offset: sheetS, end: continued, part: "sheet", globals, strings: Effect.succeed([]), limits }))
     })))
     expect(failureOf(exit)).toMatchObject({ _tag: "MalformedFile", reason: "truncated record 0x207", offset: string })
   })

@@ -137,6 +137,8 @@ export interface SheetContext {
   readonly end: number
   readonly part: string
   readonly globals: Globals
+  /** The shared strings (see `Globals.sst`), decoded when first run: the rows walk asks for them only when the sheet has LABELSST cells. */
+  readonly strings: Effect.Effect<ReadonlyArray<string>>
   readonly limits: Limits
 }
 
@@ -345,6 +347,12 @@ class SheetIndex {
 interface Tally {
   steps: number
   rows: Array<Row>
+  /**
+   * Set by the walk when it needs the shared strings: it yields, and the
+   * driver puts them in `strings` before it resumes the walk.
+   */
+  wantsStrings: boolean
+  strings: ReadonlyArray<string> | undefined
 }
 
 /** The index pass's outcome: the index, and the first failure in stream order with where it stands. */
@@ -353,6 +361,8 @@ interface Indexed {
   readonly failure: SpreadsheetError | undefined
   /** Offset of the record that failed (`AFTER_ALL` for a missing EOF); Infinity without a failure. */
   readonly failAt: number
+  /** Whether a LABELSST was read: only then do the rows need the shared strings. */
+  readonly sharedStrings: boolean
 }
 
 /**
@@ -363,6 +373,9 @@ interface Indexed {
 function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Turn, tally: Tally): Generator<void, Indexed, void> {
   const { globals, part, limits } = context
   const { maxColumns, maxCellsPerSheet, maxDisplacedRecords } = limits
+  /** The shared strings a LABELSST can refer to (checked at open, see `SstPlace`). */
+  const stringCount = globals.sst?.count ?? 0
+  let sharedStrings = false
   const index = new SheetIndex()
   const fields = new FixedReader()
   let failure: SpreadsheetError | undefined
@@ -450,9 +463,10 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
     let error: SpreadsheetError | undefined
     switch (record.type) {
       case LABELSST: {
+        sharedStrings = true
         const f = fields.fixed(data, LABELSST_MIN)
         if (f === undefined) error = truncated(part, record)
-        else if (globals.strings[f.u32(6)] === undefined) error = malformed(part, `shared string ${f.u32(6)} doesn't exist`, record.offset)
+        else if (f.u32(6) >= stringCount) error = malformed(part, `shared string ${f.u32(6)} doesn't exist`, record.offset)
         else error = countCells(f.u16(2), 1)
         break
       }
@@ -562,7 +576,7 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
     }
     if (turn.spend(RECORD_COST)) yield
   }
-  return { index, failure, failAt }
+  return { index, failure, failAt, sharedStrings }
 }
 
 /**
@@ -573,7 +587,13 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
  * each turn. A turn ends at a row's end once its budget is spent, or
  * within a row once it is `ROW_SLACK` past it.
  */
-function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: Tally): Generator<void, SpreadsheetError | undefined, void> {
+function* emitRows(
+  context: SheetContext,
+  indexed: Indexed,
+  strings: ReadonlyArray<string>,
+  turn: Turn,
+  tally: Tally
+): Generator<void, SpreadsheetError | undefined, void> {
   const { stream, globals, part, limits } = context
   const { index, failure, failAt } = indexed
   const { maxColumns, maxRows } = limits
@@ -626,7 +646,7 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
       case LABELSST: {
         const f = fields.fixed(data, LABELSST_MIN)
         if (f === undefined) return truncated(part, record)
-        const value = globals.strings[f.u32(6)]
+        const value = strings[f.u32(6)]
         if (value === undefined) return malformed(part, `shared string ${f.u32(6)} doesn't exist`, record.offset)
         add(Cell.text(f.u16(2), value))
         return undefined
@@ -770,7 +790,12 @@ function* rowsWalk(context: SheetContext, turn: Turn, tally: Tally): Generator<v
   const opened = openSubstream(context, context.globals.biff8 ? STRING : undefined)
   if (!(opened instanceof SubstreamReader)) return opened
   const indexed = yield* indexRecords(context, opened, turn, tally)
-  return yield* emitRows(context, indexed, turn, tally)
+  // the driver decodes the shared strings (once per workbook) only for a sheet with LABELSST cells
+  if (indexed.sharedStrings) {
+    tally.wantsStrings = true
+    yield
+  }
+  return yield* emitRows(context, indexed, tally.strings ?? [], turn, tally)
 }
 
 /**
@@ -781,7 +806,7 @@ function* rowsWalk(context: SheetContext, turn: Turn, tally: Tally): Generator<v
 export const sheetRows = (context: SheetContext): Stream.Stream<Row, SpreadsheetError> =>
   Stream.fromPull(Effect.map(WorkMeter, (meter) => {
     const turn = new Turn(BATCH_CELLS)
-    const tally: Tally = { steps: 0, rows: [] }
+    const tally: Tally = { steps: 0, rows: [], wantsStrings: false, strings: undefined }
     const walk = rowsWalk(context, turn, tally)
     /** Hands the steps of the last turn to the meter. */
     const report = Effect.sync(() => {
@@ -798,7 +823,15 @@ export const sheetRows = (context: SheetContext): Stream.Stream<Row, Spreadsheet
         yield* yieldNow
         if (ended === null) {
           turn.left = turn.size
-          const step = walk.next()
+          let step = walk.next()
+          if (step.done !== true && tally.wantsStrings) {
+            tally.wantsStrings = false
+            tally.strings = yield* context.strings
+            // the walk goes on with what is left of this turn's budget: the
+            // decode yields between its own batches, and a small one (or one
+            // decoded before) costs no extra turn of the event loop
+            step = walk.next()
+          }
           if (step.done === true) ended = step.value
         }
         // the rows of the turn go out first, also those before a failure
