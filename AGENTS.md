@@ -104,14 +104,18 @@ the branch head before you call a change ready, and before you review one.
    pause that grows with the input is a blocker (Safety 3, 4 and 6).
 4. **PR text.** Every sentence must be true on this head. Check the strong
    ones first: "every", "all", "any", "same error", "identical",
-   "0 differences", "fails at least one test", "no slower". Each number says
-   which in-repo command gave it. A sentence your check shows false is a
-   blocker; reword it or fix the code.
+   "0 differences", "fails at least one test", "no slower". When you write
+   a number, name the command that gave it, in-repo where you can. A
+   sentence your own check shows false is a blocker; reword it or fix the
+   code.
 
 What is not a blocker: a behaviour difference that the PR lists as
-intended, a claim whose evidence is outside the repo but which your own
-checks don't contradict (say what you could not re-run), style, and
-speculative edge cases. Report those as notes.
+intended; a claim you could not re-run (its evidence is outside the repo, or
+too slow to repeat) and that your own checks don't contradict; a surviving
+mutant on a line moved unchanged from main, or one that is equivalent; a
+SLOWER line that does not repeat in a second run, or that is in code the
+change doesn't reach; style; speculative edge cases. Report those as notes,
+not blockers, and say what you could not check.
 
 ## Process
 - Work on a branch in a git worktree. Main only moves by merges after a

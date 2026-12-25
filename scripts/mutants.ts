@@ -1,10 +1,11 @@
 /**
  * Small mutation check for a branch: makes one small change at a time
  * ("mutant") on the src/ lines this branch adds or changes against a base
- * (main by default), runs the tests that import the changed file, and lists
- * every mutant that no test catches. A surviving mutant is a bug the tests
- * would let through: add a test that fails with it, or say in the PR why the
- * mutant is equivalent (same behaviour as the original).
+ * (main by default; lines moved unchanged from the base are skipped), runs
+ * the tests that import the changed file, and lists every mutant that no
+ * test catches. A surviving mutant is a bug the tests would let through:
+ * add a test that fails with it, or say in the PR why the mutant is
+ * equivalent (same behaviour as the original).
  *
  * Mutations: < <= > >= swapped, === and !== swapped, && and || swapped,
  * `x = y` made `x += y` and `x += y` made `x = y`, `+ 1` and `- 1` dropped,
@@ -48,6 +49,13 @@ for (const l of diff.split("\n")) {
   else if (l.startsWith(" ")) next++
 }
 
+// Lines that exist as they are somewhere in the base's src/ were moved, not
+// written: mutating them tests the old tests, so they are skipped.
+const baseLines = new Set<string>()
+for (const f of sh(here, "git", "ls-tree", "-r", "--name-only", baseRef, "--", "src").split("\n")) {
+  if (f.endsWith(".ts")) for (const l of sh(here, "git", "show", `${baseRef}:${f}`).split("\n")) baseLines.add(l.trim())
+}
+
 type Mutant = { file: string; line: number; from: string; to: string; text: string }
 const operators: Array<[RegExp, (m: string) => string]> = [
   [/(?<![<=!>])<=(?!=)/g, () => "<"],
@@ -68,11 +76,16 @@ const operators: Array<[RegExp, (m: string) => string]> = [
 ]
 const skip = /^\s*(\/\/|\*|\/\*|import |export type |type |interface |readonly |\| )/
 const all: Array<Mutant> = []
+let moved = 0
 const sources = new Map<string, Array<string>>()
 for (const { file, line } of changed) {
   if (!sources.has(file)) sources.set(file, readFileSync(join(here, file), "utf8").split("\n"))
   const text = sources.get(file)![line - 1] ?? ""
   if (skip.test(text)) continue
+  if (baseLines.has(text.trim())) {
+    moved++
+    continue
+  }
   for (const [re, to] of operators) {
     // progress: each match moves re.lastIndex forward
     for (const m of text.matchAll(re)) {
@@ -84,7 +97,7 @@ for (const { file, line } of changed) {
 // spread the picks over all candidates, so every part of the change gets some
 const step = Math.max(1, all.length / max)
 const picked = all.length <= max ? all : Array.from({ length: max }, (_, i) => all[Math.floor(i * step)]!)
-console.log(`${changed.length} changed src lines, ${all.length} candidate mutants, testing ${picked.length}`)
+console.log(`${changed.length} changed src lines (${moved} moved unchanged from ${baseRef}, skipped), ${all.length} candidate mutants, testing ${picked.length}`)
 if (picked.length === 0) process.exit(0)
 
 const head = sh(here, "git", "rev-parse", "HEAD").trim()
