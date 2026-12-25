@@ -26,7 +26,7 @@ import { type Meter, WorkMeter } from "../meter.ts"
 import { addFormat, cellStyles, type CellStyles, type NumberFormat } from "../numFmt.ts"
 import { areaText, BIFF8_GRID, cellText, sheetPrefix } from "../refText.ts"
 import { uniqueSheetNames } from "../sheetNames.ts"
-import { drive, Turn, type Walk } from "../walk.ts"
+import { drive, type Turn, type Walk } from "../walk.ts"
 import { type DefinedNameEntry, toDefinedNames } from "../workbook.ts"
 import { codepageLabel, readString, type Text, textDecoder } from "./fields.ts"
 import { BATCH_CELLS, BATCH_RECORDS } from "./sheet.ts"
@@ -165,6 +165,8 @@ export interface SstPlace {
   readonly end: number
   readonly count: number
   readonly spans: StringSpans
+  /** The strings, when the open decoded them (a small SST, see `SMALL_SST`): then `spans` is empty. */
+  readonly decoded: ReadonlyArray<string> | undefined
 }
 
 /** A string longer than maxStringLength: `actual` is its character count. */
@@ -319,6 +321,14 @@ export const BATCH_BYTES = 16 * BATCH_CELLS
 /** What a record, CONTINUE, string or defined name costs besides its bytes: `BATCH_RECORDS` of them fill a turn. */
 const UNIT = BATCH_BYTES / BATCH_RECORDS
 
+/**
+ * An SST whose decode costs at most this (as `richStrings` counts it: each
+ * string a step plus its bytes; one turn's budget) is decoded at open, as
+ * it is checked: deferring it would save less than one turn, and cost the
+ * deferral's own set-up on every read of a small workbook.
+ */
+export const SMALL_SST = BATCH_BYTES
+
 /** A record the walk reads with its CONTINUEs. */
 type ContinuedKind = "Sst" | "Supbook" | "ExternSheet" | "Name"
 
@@ -338,6 +348,8 @@ class GlobalsWalk {
   readonly turn: Turn
   /** Takes the work of classifying number formats. */
   readonly meter: Meter
+  /** An SST costing at most this is decoded at open (`SMALL_SST`). */
+  readonly smallSst: number
   biff8 = true
   text: Text
   date1904 = false
@@ -355,7 +367,8 @@ class GlobalsWalk {
   /** Pointed at each record whose fixed fields are read. */
   private readonly fields = new FixedReader()
 
-  constructor(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter) {
+  constructor(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter, smallSst: number) {
+    this.smallSst = smallSst
     this.stream = stream
     this.reader = new RecordReader(stream, "workbook globals")
     this.limits = limits
@@ -608,9 +621,12 @@ class GlobalsWalk {
       return new LimitExceeded({ limit: "maxSharedStrings", max: limits.maxSharedStrings, actual: unique })
     }
     const spans = new StringSpans()
-    const count = yield* richStrings(segments, unique, limits, this.turn, spans)
+    const end = this.reader.offset
+    // a small one is decoded now, with the same steps and checks
+    const decoded = unique * UNIT + end - record.offset <= this.smallSst ? new Array<string>() : undefined
+    const count = yield* richStrings(segments, unique, limits, this.turn, decoded ?? spans)
     if (typeof count !== "number") return count
-    this.sst = { record, end: this.reader.offset, count, spans }
+    this.sst = { record, end, count, spans, decoded }
     return undefined
   }
 
@@ -689,8 +705,8 @@ function* richStrings(
  * substreams (sheet names made unique, `uniqueSheetNames`), the cell
  * styles and the defined names, one step each.
  */
-function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter): Walk<Globals, SpreadsheetError> {
-  const walk = new GlobalsWalk(stream, limits, turn, meter)
+function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter, smallSst: number): Walk<Globals, SpreadsheetError> {
+  const walk = new GlobalsWalk(stream, limits, turn, meter, smallSst)
   const started = walk.start()
   if (started !== undefined) return Result.fail(started)
   const failed = yield* walk.records()
@@ -728,8 +744,8 @@ function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Met
  * between them (`drive`). Each turn counts one batch on the work meter, and
  * the number formats classified count there too.
  */
-export const readGlobals = (stream: Uint8Array, limits: Limits): Effect.Effect<Globals, SpreadsheetError> =>
-  Effect.flatMap(WorkMeter, (meter) => drive((turn) => globalsWalk(stream, limits, turn, meter), BATCH_BYTES, "batches"))
+export const readGlobals = (stream: Uint8Array, limits: Limits, smallSst = SMALL_SST): Effect.Effect<Globals, SpreadsheetError> =>
+  Effect.flatMap(WorkMeter, (meter) => drive((turn) => globalsWalk(stream, limits, turn, meter, smallSst), BATCH_BYTES, "batches"))
 
 /**
  * The strings of an SST the globals walk checked (`SstPlace`), decoded in
@@ -740,7 +756,7 @@ export const readGlobals = (stream: Uint8Array, limits: Limits): Effect.Effect<G
  * strings decode.
  */
 export const decodeSst = (stream: Uint8Array, place: SstPlace, limits: Limits): Effect.Effect<ReadonlyArray<string>> =>
-  drive((turn) => decodeWalk(stream, place, limits, turn), BATCH_BYTES, "batches")
+  place.decoded !== undefined ? Effect.succeed(place.decoded) : drive((turn) => decodeWalk(stream, place, limits, turn), BATCH_BYTES, "batches")
 
 function* decodeWalk(stream: Uint8Array, place: SstPlace, limits: Limits, turn: Turn): Walk<ReadonlyArray<string>, never> {
   const strings: Array<string> = []
@@ -783,7 +799,7 @@ function* decodeInto(stream: Uint8Array, place: SstPlace, limits: Limits, turn: 
     }
     if (turn.spend(UNIT + cost)) yield
   }
-  yield* emptyUpTo(strings, place.count, turn)
+  if (strings.length < place.count) yield* emptyUpTo(strings, place.count, turn)
 }
 
 /** Empty strings a step of the decode holds: each is one store of "". */
@@ -803,14 +819,12 @@ function* emptyUpTo(strings: Array<string>, length: number, turn: Turn): Steps<v
 const NO_STRINGS: ReadonlyArray<string> = []
 
 /**
- * The shared strings of a workbook, decoded when first run and then kept:
- * an effect that makes that effect, once per workbook. An SST whose
- * decode fits in one turn (its cost, as `richStrings` counts it, within
- * `BATCH_BYTES`) is decoded at once, in one batch, with no fiber of its
- * own: most workbooks have a small one. A larger one is decoded by
- * `decodeSst` through `Effect.cached`, so concurrent first reads share one
- * decode, and an interrupted decode is not kept and starts again next
- * time (each run fills a list of its own).
+ * The shared strings of a workbook: an effect that makes the effect giving
+ * them, once per workbook. A small SST was decoded at open. A larger one
+ * is decoded when first run (by `decodeSst`, in turns) and then kept,
+ * through `Effect.cached`: concurrent first reads share one decode, and an
+ * interrupted decode is not kept and starts again next time (each run
+ * fills a list of its own).
  */
 export const sharedStrings = (
   stream: Uint8Array,
@@ -818,21 +832,6 @@ export const sharedStrings = (
   limits: Limits
 ): Effect.Effect<Effect.Effect<ReadonlyArray<string>>> => {
   if (place === undefined) return Effect.succeed(Effect.succeed(NO_STRINGS))
-  if (place.spans.length * UNIT + place.end - place.record.offset > BATCH_BYTES) return Effect.cached(decodeSst(stream, place, limits))
-  let decoded: ReadonlyArray<string> | undefined
-  return Effect.succeed(Effect.flatMap(WorkMeter, (meter) =>
-    Effect.sync(() => {
-      if (decoded === undefined) {
-        meter.add("batches", 1)
-        const strings: Array<string> = []
-        const steps = decodeInto(stream, place, limits, new Turn(Number.POSITIVE_INFINITY), strings)
-        // progress: with no limit on the turn the walk never yields, so
-        // one next() runs it to its end
-        while (steps.next().done !== true) {
-          // never reached
-        }
-        decoded = strings
-      }
-      return decoded
-    })))
+  if (place.decoded !== undefined) return Effect.succeed(Effect.succeed(place.decoded))
+  return Effect.cached(decodeSst(stream, place, limits))
 }

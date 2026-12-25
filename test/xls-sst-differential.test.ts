@@ -163,11 +163,12 @@ describe("xls shared strings: decoded from the noted places, as one decoding wal
         if (result.empty > 0 && result.runs + result.continued === 0) allEmpty++
         runs += result.runs
         continued += result.continued
+        expect(result.deferred).toEqual(result.walked)
         expect(result.decoded).toEqual(result.walked)
         if (built.whole) {
           whole++
           // an SST read whole is its strings
-          expect(result.decoded).toEqual(built.texts)
+          expect(result.deferred).toEqual(built.texts)
         }
       }),
       { numRuns: 3000 }

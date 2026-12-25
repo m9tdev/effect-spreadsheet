@@ -731,9 +731,12 @@ describe("xls globals: shared strings are checked at open and decoded with the f
     // the SST's head says 1 string; its CONTINUEs hold all of `list`
     const continues = sstOf(list).slice(1)
     const one = X.record(SST, [...X.u32(1), ...X.u32(1)])
-    const wb = await read({ globals: [one, ...continues], sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, 0)] }] })
-    // one batch: the decode's first, which holds the one string
-    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["s00000"], batches: 1 })
+    const stream = X.workbookStream({ globals: [one, ...continues], sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, 0)] }] })
+    // deferred, however small it is
+    const globals = await Effect.runPromise(readGlobals(stream, SpreadsheetLimits.defaults, 0))
+    expect(globals.sst?.decoded).toBeUndefined()
+    expect(await Effect.runPromise(decodeSst(stream, globals.sst!, SpreadsheetLimits.defaults))).toEqual(["s00000"])
+    expect(await texts(await Effect.runPromise(Xls.read(stream)))).toEqual(["s00000"])
   })
 
   it("decodes strings in one run and strings over CONTINUEs alike: width switches, runs, phonetic data, empty ones", async () => {
@@ -765,17 +768,18 @@ describe("xls globals: shared strings are checked at open and decoded with the f
     expect(rows).toEqual([])
   })
 
-  it("a small SST too is decoded once, on the first rows read of a sheet with shared-string cells", async () => {
+  it("a small SST is decoded at open, as it is checked: no rows read decodes it again", async () => {
     const small = X.workbookStream({
       globals: [X.sst(["a", "b", "c"])],
-      sheets: [{ name: "A", records: [X.labelSst(0, 0, 0, 0)] }, { name: "B", records: [X.labelSst(0, 0, 0, 2)] }, { name: "C", records: [X.number(0, 0, 0, 7)] }]
+      sheets: [{ name: "A", records: [X.labelSst(0, 0, 0, 0)] }, { name: "B", records: [X.labelSst(0, 0, 0, 2)] }]
     })
+    const globals = await Effect.runPromise(readGlobals(small, SpreadsheetLimits.defaults))
+    expect(globals.sst?.decoded).toEqual(["a", "b", "c"])
     const wb = (await batchesOf(Xls.read(small))).value
-    expect((await batchesOf(Effect.all([0, 1, 2].map((k) => Workbook.sheetDetails(wb, k))))).batches).toBe(0)
-    expect(await batchesOf(rowsOf(wb, 2))).toEqual({ value: [7], batches: 0 })
-    expect(await batchesOf(rowsOf(wb, 1))).toEqual({ value: ["c"], batches: 1 })
-    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["a"], batches: 0 })
     expect(await batchesOf(rowsOf(wb, 1))).toEqual({ value: ["c"], batches: 0 })
+    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["a"], batches: 0 })
+    // the large one of these tests is not
+    expect((await Effect.runPromise(readGlobals(bytes, SpreadsheetLimits.defaults))).sst?.decoded).toBeUndefined()
   })
 
   it("the decode yields to the event loop as the open's walk does", async () => {

@@ -1,8 +1,9 @@
 /**
- * Reads the shared strings of every XLS in the corpus two ways and checks
- * they are the same (test/helpers/sst.ts): as the reader decodes them, from
- * the places its open noted, and by one walk that decodes each string as it
- * reads it. The corpus: test/corpus/generated, test/corpus/hidden-rows and,
+ * Reads the shared strings of every XLS in the corpus and checks they are
+ * the same strings (test/helpers/sst.ts): decoded from the places the open
+ * noted (every SST deferred, however small), as the reader gives them (a
+ * small SST decoded at open), and by one walk that decodes each string as
+ * it reads it. The corpus: test/corpus/generated, test/corpus/hidden-rows and,
  * when fetched, the SheetJS test files in test/corpus/.cache. Every file is
  * probed by its bytes, whatever its name; BIFF8 and BIFF5 workbooks count
  * (BIFF5 has no SST).
@@ -67,11 +68,14 @@ for (const path of files) {
   counts.empty += compared.empty
   counts.runs += compared.runs
   counts.continued += compared.continued
-  const same = compared.decoded.length === compared.walked.length && compared.decoded.every((s, k) => s === compared.walked[k])
-  if (!same) {
-    counts.different++
-    const at = compared.decoded.findIndex((s, k) => s !== compared.walked[k])
-    console.log(`DIFFERENT ${relative(root, path)}: ${compared.decoded.length} vs ${compared.walked.length} strings, first difference at ${at}`)
+  // progress: two lists per file
+  for (const [way, list] of [["deferred", compared.deferred], ["as read", compared.decoded]] as const) {
+    const same = list.length === compared.walked.length && list.every((s, k) => s === compared.walked[k])
+    if (!same) {
+      counts.different++
+      const at = list.findIndex((s, k) => s !== compared.walked[k])
+      console.log(`DIFFERENT ${relative(root, path)} (${way}): ${list.length} vs ${compared.walked.length} strings, first difference at ${at}`)
+    }
   }
 }
 console.log(JSON.stringify(counts))
