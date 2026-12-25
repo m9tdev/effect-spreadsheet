@@ -31,15 +31,22 @@ export const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true })
  * "Compressed" (8-bit) characters are the low bytes of UTF-16 code units:
  * byte 0x80 is U+0080, not the windows-1252 euro sign (a TextDecoder with
  * "latin1" or "iso-8859-1" would be windows-1252, per the Encoding spec).
+ *
+ * The bytes go to `String.fromCharCode` as its arguments through `apply`
+ * (a spread would walk them through the iterator protocol, several times
+ * slower), at most `STEP` at a time to keep the argument list small.
  */
 export const compressed = (bytes: Uint8Array): string => {
   let out = ""
-  // progress: k increases by up to 8192 per step up to bytes.length
-  for (let k = 0; k < bytes.length; k += 8192) {
-    out += String.fromCharCode(...bytes.subarray(k, Math.min(bytes.length, k + 8192)))
+  // progress: k increases by STEP per step up to bytes.length
+  for (let k = 0; k < bytes.length; k += STEP) {
+    out += String.fromCharCode.apply(null, bytes.subarray(k, Math.min(bytes.length, k + STEP)) as unknown as Array<number>)
   }
   return out
 }
+
+/** Most bytes `compressed` passes to `String.fromCharCode` in one call. */
+export const STEP = 8192
 
 /**
  * The data of one logical record: a record's data, then the data of each
