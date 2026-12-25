@@ -4,7 +4,13 @@
  * that one read's; the median of the rounds is printed per file. Not a test:
  * the numbers depend on the machine and its load (cpuMs less so than ms).
  *
- * Run: node scripts/bench/read-file.ts [--rounds N] [--node-arg ARG]... FILE...
+ * Run: node scripts/bench/read-file.ts [--rounds N] [--node-arg ARG]... [--tree DIR]... FILE...
+ *
+ * With `--tree DIR` (twice or more: a checkout of main and one of a branch,
+ * each with this script and its dependencies installed), each round reads
+ * every file once with each tree's reader, interleaved, so load changes on
+ * the machine hit every tree alike; the medians and the fastest round (min)
+ * are printed per file and tree.
  *
  * Per file: openMs (Spreadsheet.read), rowsMs (streaming all rows), ms (both),
  * cpuMs (process CPU of both), maxRssMB (the process's peak resident memory,
@@ -74,39 +80,55 @@ if (args[0] === "--once") {
 } else {
   let rounds = 5
   const nodeArgs: Array<string> = []
+  const trees: Array<string> = []
   const files: Array<string> = []
   // progress: i increases by 1 or 2 each turn, up to args.length
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--rounds") rounds = Number(args[++i])
     else if (args[i] === "--node-arg") nodeArgs.push(args[++i]!)
+    else if (args[i] === "--tree") trees.push(args[++i]!)
     else files.push(args[i]!)
   }
+  const scripts = trees.length === 0 ? [self] : trees.map((tree) => `${tree}/scripts/bench/read-file.ts`)
+  const runOnce = (script: string, file: string): Record<string, number | string> => {
+    try {
+      const out = execFileSync(process.execPath, [...nodeArgs, script, "--once", file], {
+        encoding: "utf8",
+        maxBuffer: 1 << 20,
+        stdio: ["ignore", "pipe", "pipe"]
+      })
+      return JSON.parse(out.trim().split("\n").at(-1)!)
+    } catch (error) {
+      const e = error as { stderr?: string; status?: number }
+      return { error: `exit ${e.status}: ${(e.stderr ?? "").trim().split("\n").at(-1) ?? ""}` }
+    }
+  }
+  const keys = ["openMs", "rowsMs", "ms", "cpuMs", "maxRssMB"] as const
   for (const file of files) {
-    const runs: Array<Record<string, number | string>> = []
+    const runs: Array<Array<Record<string, number | string>>> = scripts.map(() => [])
     // progress: r up to rounds
     for (let r = 0; r < rounds; r++) {
-      try {
-        const out = execFileSync(process.execPath, [...nodeArgs, self, "--once", file], {
-          encoding: "utf8",
-          maxBuffer: 1 << 20,
-          stdio: ["ignore", "pipe", "pipe"]
-        })
-        runs.push(JSON.parse(out.trim().split("\n").at(-1)!))
-      } catch (error) {
-        const e = error as { stderr?: string; status?: number }
-        runs.push({ error: `exit ${e.status}: ${(e.stderr ?? "").trim().split("\n").at(-1) ?? ""}` })
-        break
+      // progress: t up to scripts.length; the order turns each round
+      for (let t = 0; t < scripts.length; t++) {
+        const k = (t + r) % scripts.length
+        if (runs[k]!.some((run) => run.error !== undefined)) continue
+        runs[k]!.push(runOnce(scripts[k]!, file))
       }
     }
-    const ok = runs.filter((run) => run.error === undefined)
-    const prints = [...new Set(ok.map((run) => run.fingerprint))]
-    const keys = ["openMs", "rowsMs", "ms", "cpuMs", "maxRssMB"] as const
-    console.log(JSON.stringify({
-      file: file.split("/").slice(-1)[0],
-      rounds: ok.length,
-      ...Object.fromEntries(keys.map((key) => [key, ok.length > 0 ? median(ok.map((run) => run[key] as number)) : null])),
-      fingerprint: prints.length === 1 ? prints[0] : prints,
-      ...(ok.length < runs.length ? { error: runs.at(-1)!.error } : {})
-    }))
+    runs.forEach((treeRuns, k) => {
+      const ok = treeRuns.filter((run) => run.error === undefined)
+      const prints = [...new Set(ok.map((run) => run.fingerprint))]
+      console.log(JSON.stringify({
+        file: file.split("/").slice(-1)[0],
+        ...(trees.length === 0 ? {} : { tree: trees[k] }),
+        rounds: ok.length,
+        ...Object.fromEntries(keys.map((key) => [key, ok.length > 0 ? median(ok.map((run) => run[key] as number)) : null])),
+        ...(trees.length === 0 ? {} : {
+          min: Object.fromEntries(keys.map((key) => [key, ok.length > 0 ? Math.min(...ok.map((run) => run[key] as number)) : null]))
+        }),
+        fingerprint: prints.length === 1 ? prints[0] : prints,
+        ...(ok.length < treeRuns.length ? { error: treeRuns.at(-1)!.error } : {})
+      }))
+    })
   }
 }
