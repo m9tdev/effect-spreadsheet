@@ -36,6 +36,8 @@
 //   ORACLE_SELFTEST_ONLY=G,H        run only these cases (A-H, G1, G2; unknown names exit 2)
 //   ORACLE_SELFTEST_G2_TIMEOUT_MS=N G2 child timeout in ms (positive integer, default 60000)
 //   ORACLE_SELFTEST_G2_TZ=Zone      G2's zone, only to show the offset-0 guard (e.g. Bogus/Zone)
+//   ORACLE_SELFTEST_THROW_IN=C      make that case (A-H) throw once its oracle runs, only to show
+//                                   that a throwing case is a failed check and leaves no process
 
 import { execFile, execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
@@ -60,9 +62,17 @@ for (const d of fs.readdirSync(os.tmpdir())) {
   if (gone) fs.rmSync(path.join(os.tmpdir(), d), { recursive: true, force: true })
 }
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `oracle-selftest-${process.pid}-`))
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { fs.rmSync(tmp, { recursive: true, force: true }); process.exit(1) })
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { for (const p of oracles) { try { p.kill("SIGKILL") } catch {} } fs.rmSync(tmp, { recursive: true, force: true }); process.exit(1) })
 const haveSheetJS = fs.existsSync(SHEETJS_ENTRY)
 const execFileAsync = promisify(execFile)
+// Async execFile puts the exit status in `code` and marks a timeout kill only with `killed`.
+// This gives childErrorDetail what execFileSync would: code ETIMEDOUT on a timeout, else no code
+// (a string code such as ENOENT is kept) and the signal, if any.
+function asSyncError(err) {
+  const timedOut = err?.killed && typeof err.code !== "string"
+  const code = timedOut ? "ETIMEDOUT" : typeof err?.code === "string" ? err.code : undefined
+  return { stderr: err?.stderr, code, signal: err?.signal ?? undefined, message: err?.message }
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 const childrenOf = (pid) => {
@@ -83,8 +93,24 @@ function newReport(name) {
   }
 }
 
+// Every oracle the cases start, so none outlives the run even when a case throws midway.
+const oracles = new Set()
+function spawnOracle(cache, env, args) {
+  const p = spawn(process.execPath, [ORACLE, ...args], { env: { ...process.env, CORPUS_CACHE_DIR: cache, ...env }, stdio: ["ignore", "pipe", "pipe"] })
+  oracles.add(p)
+  p.on("exit", () => oracles.delete(p))
+  return p
+}
+// SIGKILLs every oracle still running and its children (their probes), then waits for them to go.
+async function killOracles() {
+  const pids = []
+  for (const p of oracles) pids.push(...childrenOf(p.pid), p.pid)
+  for (const pid of pids) { try { process.kill(pid, "SIGKILL") } catch {} }
+  for (let i = 0; i < 20 && pids.some(alive); i++) await sleep(100)
+}
+
 function startOracle(cache, env, args) {
-  const p = spawn(process.execPath, [ORACLE, "--source", "hidden-rows", "--force", ...args], { env: { ...process.env, CORPUS_CACHE_DIR: cache, ...env }, stdio: ["ignore", "pipe", "pipe"] })
+  const p = spawnOracle(cache, env, ["--source", "hidden-rows", "--force", ...args])
   let out = ""
   p.stdout.on("data", (d) => { out += d })
   p.stderr.on("data", (d) => { out += d })
@@ -180,10 +206,7 @@ async function timeZoneCase({ cache, check }, name, { g1 = true, g2 = true } = {
     // async, so the other cases' timers and children keep running meanwhile
     got = JSON.parse((await execFileAsync(process.execPath, ["--input-type=module", "-e", code], { env, encoding: "utf8", timeout, killSignal: "SIGKILL" })).stdout)
   } catch (err) {
-    // Async execFile puts the exit status in `code` and marks a timeout kill only with `killed`;
-    // give childErrorDetail what execFileSync would (code ETIMEDOUT on a timeout, else a signal).
-    const errCode = err?.killed && typeof err.code !== "string" ? "ETIMEDOUT" : typeof err?.code === "string" ? err.code : undefined
-    const detail = err instanceof SyntaxError ? childErrorDetail(err) : childErrorDetail({ stderr: err?.stderr, code: errCode, signal: err?.signal ?? undefined, message: err?.message })
+    const detail = childErrorDetail(err instanceof SyntaxError ? err : asSyncError(err))
     // a failing child (or bad output) is a failed check, not a crash of the whole selftest
     return check(label, false, detail)
   }
@@ -198,7 +221,7 @@ async function retryTimeoutCase({ cache, check }, name) {
   const first = statuses()
   check(`${name}: a run with --timeout 0.001 times out`, r.code === 0 && first.length > 0 && first.every((s) => s === "timeout"), first.join(","))
   // startOracle passes --force; run the oracle directly without it
-  const p = spawn(process.execPath, [ORACLE, "--source", "hidden-rows", ...args], { env: { ...process.env, CORPUS_CACHE_DIR: cache }, stdio: ["ignore", "pipe", "pipe"] })
+  const p = spawnOracle(cache, {}, ["--source", "hidden-rows", ...args])
   let out = ""
   p.stdout.on("data", (d) => { out += d }); p.stderr.on("data", (d) => { out += d })
   const code = await new Promise((res) => p.on("exit", (c) => res(c)))
@@ -266,18 +289,29 @@ const cases = [
   [g1 || g2, true, "G time zone", (r) => timeZoneCase(r, "G", { g1, g2 })],
   [wanted("H"), true, "H timeout retried", (r) => retryTimeoutCase(r, "H timeout retried")]
 ]
-try {
-  const reports = await Promise.all(cases.filter(([on]) => on).map(async ([, needs, label, run]) => {
-    const report = newReport(label)
-    if (needs && !haveSheetJS) { missingSheetJS(report, label); return report }
+// A case that throws (e.g. a missing expected/ dir after the oracle died) is a failed check
+// with the error's first line; the other cases still run to their end and print their lines.
+const reports = await Promise.all(cases.filter(([on]) => on).map(async ([, needs, label, run]) => {
+  const report = newReport(label)
+  if (needs && !haveSheetJS) { missingSheetJS(report, label); return report }
+  try {
     execFileSync(process.execPath, [MANIFEST], { env: { ...process.env, CORPUS_CACHE_DIR: report.cache }, stdio: "ignore" })
-    await run(report)
-    return report
-  }))
-  for (const r of reports) for (const line of r.lines) console.log(line)
-} finally {
-  fs.rmSync(tmp, { recursive: true, force: true })
-}
+    const running = run(report)
+    if (process.env.ORACLE_SELFTEST_THROW_IN === label[0]) {
+      // let the case's oracle start first, so the throw comes while it runs
+      for (let i = 0; i < 50 && oracles.size === 0; i++) await sleep(20)
+      running.catch(() => {})
+      throw new Error(`planted throw in case ${label[0]} (ORACLE_SELFTEST_THROW_IN)`)
+    }
+    await running
+  } catch (err) {
+    report.check(`${label}: case threw`, false, String(err?.stack ?? err).split("\n")[0])
+  }
+  return report
+}))
+for (const r of reports) for (const line of r.lines) console.log(line)
+await killOracles()
+fs.rmSync(tmp, { recursive: true, force: true })
 const only = ONLY ? ` (only: ${[...ONLY].join(",")})` : ""
 if (ran === 0) {
   console.log(`no check ran${only}`)

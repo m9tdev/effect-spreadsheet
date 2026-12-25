@@ -23,7 +23,7 @@ const runSelftest = (extra, timeout) => new Promise((resolve) => {
   p.stdout.setEncoding("utf8").on("data", (d) => { stdout += d })
   p.stderr.setEncoding("utf8").on("data", (d) => { stderr += d })
   const killer = setTimeout(() => p.kill("SIGKILL"), timeout)
-  p.on("close", (status, signal) => { clearTimeout(killer); resolve({ status, signal, stdout, stderr }) })
+  p.on("close", (status, signal) => { clearTimeout(killer); resolve({ pid: p.pid, status, signal, stdout, stderr }) })
 })
 
 // The selftest runs are independent (each has its own temp dir), so the tests run concurrently.
@@ -108,6 +108,27 @@ describe("oracle-selftest.mjs", { concurrency: true }, () => {
     // empty means the default
     const ok = await runSelftest({ ORACLE_SELFTEST_G2_TIMEOUT_MS: "", ORACLE_SELFTEST_ONLY: "C" }, 60_000)
     assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+  })
+
+  test("a case that throws is a failed check; the other cases still report, and no process outlives the run", async () => {
+    // A's oracle with a fake SheetJS that is busy for 20 s while loading: its children are still
+    // running when A throws, so only the selftest's cleanup can stop them in time (and they end
+    // by themselves after 20 s, so a failing run leaves nothing spinning for long).
+    const fake = fs.mkdtempSync(path.join(os.tmpdir(), "selftest-fake-sheetjs-"))
+    fs.writeFileSync(path.join(fake, "xlsx.js"), "const t = Date.now(); while (Date.now() - t < 20_000) {}\n")
+    const r = await runSelftest({ ORACLE_SELFTEST_ONLY: "A,C", ORACLE_SELFTEST_THROW_IN: "A", SHEETJS_DIR: fake }, 60_000)
+    // processes still running with this selftest's temp dir as their cache (Linux /proc)
+    const tag = `oracle-selftest-${r.pid}-`
+    const left = fs.readdirSync("/proc").filter((d) => /^\d+$/.test(d)).filter((d) => {
+      try { return fs.readFileSync(`/proc/${d}/environ`, "latin1").includes(tag) } catch { return false }
+    })
+    fs.rmSync(fake, { recursive: true, force: true })
+    assert.equal(r.status, 1, r.stdout + r.stderr)
+    assert.match(r.stdout, /^FAIL A parent SIGKILL: case threw {2}— Error: planted throw in case A/m)
+    assert.match(r.stdout, /^ok {3}C throwing xlsx\.js: aborts with exit 2/m)
+    assert.match(r.stdout, /check\(s\) failed/)
+    assert.doesNotMatch(r.stderr, /^\s+at /m, "a crash, not a failed check")
+    assert.deepEqual(left, [], "processes left from the run")
   })
 
   test("REQUIRE_ORACLE=1: checks that need SheetJS fail instead of skipping when it is missing", async () => {
