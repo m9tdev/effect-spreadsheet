@@ -226,14 +226,12 @@ export class RecordBuilder {
       case "Ready":
         return this.record(row, phase, out)
       case "AwaitFirstRow":
-        this.phase = ready(row, this.meter)
-        return 0
+        return this.header(row)
       case "AwaitRow": {
-        if (row.index < phase.at) return 0
-        if (row.index === phase.at) {
-          this.phase = ready(row, this.meter)
-          return 0
-        }
+        // Rows before the header give no record, but their cells still
+        // count against maxCellsPerSheet, as every row's cells do.
+        if (row.index < phase.at) return this.countCells(row.cells.length) ?? 0
+        if (row.index === phase.at) return this.header(row)
         // The header row isn't in the data (rows can be sparse): no names,
         // and this row is data.
         const next = ready(undefined, this.meter)
@@ -243,6 +241,14 @@ export class RecordBuilder {
       default:
         return absurd(phase)
     }
+  }
+
+  /** Takes `row` as the header: its cells count against maxCellsPerSheet, then name the columns. */
+  private header(row: Row): number | LimitExceeded {
+    const over = this.countCells(row.cells.length)
+    if (over !== undefined) return over
+    this.phase = ready(row, this.meter)
+    return 0
   }
 
   /**

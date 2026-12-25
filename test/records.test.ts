@@ -224,11 +224,12 @@ describe("toRecords", () => {
   it.effect("cells count against maxCellsPerSheet, defval fills against maxRecordFields", () =>
     Effect.gen(function*() {
       const rows = yield* csvRows("a,b,c\n1\n2\n3\n")
-      // 3 records x (1 value in "a" + 2 fills for "b", "c"): 6 fills, 3 cells
+      // 3 records x (1 value in "a" + 2 fills for "b", "c"): 6 fills;
+      // 3 header cells + 3 data cells: 6 cells
       const ok = yield* Spreadsheet.toRecords(rows, {
         header: "first-row",
         defval: null,
-        limits: { maxCellsPerSheet: 3, maxRecordFields: 6 }
+        limits: { maxCellsPerSheet: 6, maxRecordFields: 6 }
       })
       assert.strictEqual(ok.length, 3)
       assert.deepStrictEqual(ok[0], { a: "1", b: null, c: null })
@@ -295,12 +296,35 @@ describe("toRecords", () => {
       assert.deepStrictEqual([error.limit, error.actual], ["maxCellsPerSheet", 3])
     }))
 
+  it.effect("the header row and the rows before it count against maxCellsPerSheet", () =>
+    Effect.gen(function*() {
+      const wide: Array<Row> = [
+        { index: 0, hidden: false, cells: [0, 1, 2, 3, 4].map((c) => Cell.text(c, `h${c}`)) },
+        { index: 1, hidden: false, cells: [Cell.text(0, "x")] }
+      ]
+      const header = yield* Effect.flip(Spreadsheet.toRecords(wide, { header: "first-row", limits: { maxCellsPerSheet: 3 } }))
+      assert(header._tag === "LimitExceeded")
+      assert.deepStrictEqual([header.limit, header.actual], ["maxCellsPerSheet", 5])
+      assert.deepStrictEqual(yield* Spreadsheet.toRecords(wide, { header: "first-row", limits: { maxCellsPerSheet: 6 } }), [{ h0: "x" }])
+      // 5 one-cell rows before the header at row 5, then the header and one data row
+      const skipped: Array<Row> = [
+        ...[0, 1, 2, 3, 4].map((index) => ({ index, hidden: false, cells: [Cell.text(0, "skip")] })),
+        { index: 5, hidden: false, cells: [Cell.text(0, "h")] },
+        { index: 6, hidden: false, cells: [Cell.text(0, "v")] }
+      ]
+      const before = yield* Effect.flip(Spreadsheet.toRecords(skipped, { header: 5, limits: { maxCellsPerSheet: 3 } }))
+      assert(before._tag === "LimitExceeded")
+      assert.deepStrictEqual([before.limit, before.actual], ["maxCellsPerSheet", 4])
+      assert.deepStrictEqual(yield* Spreadsheet.toRecords(skipped, { header: 5, limits: { maxCellsPerSheet: 7 } }), [{ h: "v" }])
+    }))
+
   it.effect("records built before a limit hit in the same chunk are emitted first", () =>
     Effect.gen(function*() {
       const got: Array<unknown> = []
+      // the header cell and two data cells fit in 3
       const stream = Spreadsheet.toRecords(Csv.rows(enc("h\n1\n2\n3\n4"), { inferTypes: true }), {
         header: "first-row",
-        limits: { maxCellsPerSheet: 2 }
+        limits: { maxCellsPerSheet: 3 }
       })
       const error = yield* Effect.flip(Stream.runForEach(stream, (r) => Effect.sync(() => got.push(r))))
       assert.deepStrictEqual(got, [{ h: 1 }, { h: 2 }])
