@@ -48,6 +48,19 @@
  * `work`, and handed to the work meter after each piece); a token split
  * across many pieces is collected in parts and joined once.
  *
+ * Fast paths: spreadsheet parts are mostly short tags with a few repeated
+ * names, so a start tag that lies within the piece and is short
+ * (`FAST_TAG`, `FAST_ATTRIBUTES`) is parsed in one pass instead of being
+ * scanned for its '>' and then parsed, and so is an end tag that closes
+ * the open element. Their names are interned in small tables
+ * (`ELEMENT_NAMES`), so a repeated one is matched in place, without a
+ * slice or a name check. A fast path gives up, before it changes any
+ * state, on anything unusual (a split, a long tag, a bad name or
+ * reference, a duplicate attribute, a second root, the depth limit); the
+ * general scan, unchanged, then reads the same input and reports what is
+ * wrong. The events, the errors and the work counted are the same either
+ * way.
+ *
  * @internal
  */
 import { absurd } from "effect/Function"
@@ -156,9 +169,80 @@ type Mode = { readonly _tag: "Text" } | Markup
  */
 export const tagBound = (maxStringLength: number): number => Math.max(maxStringLength + 65_536, 2 * maxStringLength)
 
+/**
+ * The longest tag (its characters after the '<', up to and with the '>')
+ * and the most attributes the start-tag fast path takes; longer ones go to
+ * the general scan. Both are capped by the limits (`maxStringLength`,
+ * `maxXmlAttributes`), so a tag the fast path takes is within every bound
+ * the general scan checks: each part of it, and the whole tag, is shorter
+ * than `maxStringLength`, and its values are not more than
+ * `maxXmlAttributes`.
+ */
+const FAST_TAG = 1024
+const FAST_ATTRIBUTES = 8
+
 /** Shared, so that text and tags cost no allocation. */
 const TEXT: Mode = { _tag: "Text" }
 const TAG: Tag = { _tag: "Tag" }
+/** Shared by every start tag without attributes that the fast path reads. */
+const NO_ATTRIBUTES: XmlAttributes = []
+
+/** A valid name as written (`qname`, e.g. `x:row`), and its local name (`row`). */
+interface Name {
+  readonly qname: string
+  readonly local: string
+}
+
+/**
+ * Names are cached when shorter than this, each in the slot of its length
+ * and 7 bits mixed from its first and last characters: prefixed names
+ * (`x:c`, `x:v`) share their first character, and names of one length
+ * often do (`row`, `rPr`), so a slot by the first character alone made
+ * them push each other out on every tag.
+ */
+const CACHED_NAME = 32
+const NAME_SLOTS = CACHED_NAME << 7
+
+/** The slot of the name `src[from, to)`, or -1 if it is empty or too long to cache. */
+const nameSlot = (src: string, from: number, to: number): number => {
+  const length = to - from
+  return length > 0 && length < CACHED_NAME ? (length << 7) | ((src.charCodeAt(from) + 5 * src.charCodeAt(to - 1)) & 0x7F) : -1
+}
+
+/**
+ * The names the tokenizers have seen, so that a repeated element or
+ * attribute name is matched in place (compared a character at a time,
+ * without a slice or a name check) and comes out as the same string, so
+ * that comparing it (end tags, duplicate attributes, handlers) is cheap.
+ * Element names are kept with their local names; attribute names alone,
+ * so that a miss on one (a new name in a taken slot) allocates nothing
+ * more than the slice it needs anyway.
+ *
+ * One pair of tables serves every tokenizer: a read has many small parts
+ * (a tiny workbook is mostly set-up), and tables of their own would cost
+ * each of them 4096 slots twice. Sharing them is safe because a cached
+ * name is only ever used after it is compared, character by character,
+ * with the input: what other reads left there changes the speed, never
+ * the result.
+ *
+ * Bounded, because names are untrusted: each table is direct-mapped,
+ * `NAME_SLOTS` slots of one name each (in the slot of `nameSlot`), and a
+ * new name takes its slot from the one there. So each holds at most 4096
+ * names of under 32 characters, whatever the input, each its own copy
+ * (see `own`); a file of many distinct names that share slots costs a miss
+ * (the slice and name check, as without the cache) per name.
+ */
+const ELEMENT_NAMES: Array<Name | undefined> = new Array<Name | undefined>(NAME_SLOTS).fill(undefined)
+const ATTRIBUTE_NAMES: Array<string | undefined> = new Array<string | undefined>(NAME_SLOTS).fill(undefined)
+
+/**
+ * A copy of `s` that shares no memory with the string it was sliced from.
+ * V8 makes a slice of 13 characters or more a view of its parent (shorter
+ * ones are copies already), so a cached name sliced from a piece would
+ * keep that whole piece alive, and a file of many distinct long names
+ * could keep one piece per slot: hundreds of MB.
+ */
+const own = (s: string): string => (s.length < 13 ? s : (JSON.parse(JSON.stringify(s)) as string))
 
 /**
  * The scan of a start or end tag, carried across pieces (one per
@@ -211,6 +295,16 @@ const localName = (qname: string): string => {
 const isSpace = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0A || c === 0x0D
 
 /**
+ * Whether `s` has `name` at `at`, compared a character at a time: names are
+ * short, and this is faster for them than `startsWith`.
+ */
+const sameAt = (s: string, at: number, name: string): boolean => {
+  // progress: k increases up to name.length
+  for (let k = 0; k < name.length; k++) if (s.charCodeAt(at + k) !== name.charCodeAt(k)) return false
+  return true
+}
+
+/**
  * A rough XML name check: non-empty, no whitespace or markup characters
  * (`< > / = ! ? " ' &`), not starting with `-`, `.` or a digit.
  * "Whitespace" is exactly JavaScript's `\s` (the earlier regex used it):
@@ -235,6 +329,35 @@ export const isName = (s: string): boolean => {
   return true
 }
 
+/** The value of a hex digit's character code, or -1. */
+const hexValue = (c: number): number => {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30
+  const l = c | 0x20
+  return l >= 0x61 && l <= 0x66 ? l - 0x57 : -1
+}
+
+/**
+ * The code of the character reference whose text after `&#` is
+ * `raw[from, to)`: `x` or `X` and hex digits, or decimal digits; -1 when
+ * another character is in it. Leading zeros count for nothing
+ * (`&#00000065;` is "A"), no digits give 0, and a long number grows past
+ * U+10FFFF (to Infinity at worst), so the caller's range check rejects all
+ * three.
+ */
+const characterReference = (raw: string, from: number, to: number): number => {
+  const x = raw.charCodeAt(from)
+  const hex = x === 0x78 || x === 0x58
+  let code = 0
+  // progress: p increases up to to
+  for (let p = hex ? from + 1 : from; p < to; p++) {
+    const c = raw.charCodeAt(p)
+    const d = hex ? hexValue(c) : c >= 0x30 && c <= 0x39 ? c - 0x30 : -1
+    if (d < 0) return -1
+    code = code * (hex ? 16 : 10) + d
+  }
+  return code
+}
+
 export class XmlTokenizer implements XmlElement {
   /** Characters examined in the current piece (each input character a bounded number of times). */
   private work = 0
@@ -248,11 +371,19 @@ export class XmlTokenizer implements XmlElement {
   private readonly tag: TagScan = { start: false, quote: 0, part: 0, values: 0, length: 0, parts: [] }
   /** `tagBound` of the limits. */
   private readonly tagMax: number
+  /** The longest tag and the most attributes the fast paths take (see `FAST_TAG`); 0 when they are off. */
+  private readonly fastTag: number
+  private readonly fastAttributes: number
+  /** The tags the fast paths read (see `fastTagsRead`). */
+  private fastTags = 0
+  /** The positions of the attributes of the tag the fast path reads: name start and end, value start and end, and 1 if the value needs decoding. */
+  private readonly spans = new Int32Array(5 * FAST_ATTRIBUTES)
 
   private text: Array<string> = []
   private textLength = 0
 
-  private readonly stack: Array<string> = []
+  /** The open elements, innermost last. */
+  private readonly stack: Array<Name> = []
   /** The depth (stack length) of the element whose subtree is skipped, or 0. */
   private skipAt = 0
   /** The depth of the element whose text is collected, or 0. */
@@ -275,12 +406,23 @@ export class XmlTokenizer implements XmlElement {
   /** The error that stopped tokenizing: every later `feed` and `end` returns it. */
   private failure: SpreadsheetError | undefined
 
-  constructor(handler: XmlHandler, limits: XmlLimits, part?: string, meter: Meter = noMeter) {
+  /**
+   * `fastPaths` is for tests, which compare the fast paths with the general
+   * scan: off, every tag takes the general scan.
+   */
+  constructor(handler: XmlHandler, limits: XmlLimits, part?: string, meter: Meter = noMeter, fastPaths = true) {
     this.handler = handler
     this.limits = limits
     this.tagMax = tagBound(limits.maxStringLength)
+    this.fastTag = fastPaths ? Math.max(0, Math.min(FAST_TAG, limits.maxStringLength)) : 0
+    this.fastAttributes = Math.max(0, Math.min(FAST_ATTRIBUTES, limits.maxXmlAttributes))
     this.part = part
     this.meter = meter
+  }
+
+  /** How many tags the fast paths read, for tests that check they are taken. */
+  get fastTagsRead(): number {
+    return this.fastTags
   }
 
   skip(): void {
@@ -341,6 +483,16 @@ export class XmlTokenizer implements XmlElement {
           // NaN when the piece ends after '<'
           const first = chunk.charCodeAt(lt + 1)
           if (lt + 1 < n && first !== 0x21 && first !== 0x3F) {
+            const fast = first === 0x2F ? this.fastEndTag(chunk, lt + 1) : this.fastStartTag(chunk, lt + 1)
+            if (fast !== -1) {
+              if (typeof fast !== "number") {
+                error = fast
+                break
+              }
+              // (fast is past the tag's '>', so i moves forward)
+              i = fast
+              continue
+            }
             const next = this.scanTag(this.beginTag(first !== 0x2F), chunk, lt + 1)
             if (typeof next !== "number") {
               error = next
@@ -692,10 +844,125 @@ export class XmlTokenizer implements XmlElement {
     if (this.stack.length >= this.limits.maxXmlDepth) {
       return new LimitExceeded({ limit: "maxXmlDepth", max: this.limits.maxXmlDepth, actual: this.stack.length + 1 })
     }
+    return this.openElement({ qname, local: localName(qname) }, attributes, selfClosing)
+  }
+
+  /**
+   * A start tag within the piece, of at most `fastTag` characters (after the
+   * '<', with the '>') and at most `fastAttributes` attributes, read in one
+   * pass; `i` is after its '<'. Returns the position after its '>', or the
+   * handler's error. Returns -1 on anything else (the piece or the fast
+   * bounds end first, a bad name, a bad or duplicate attribute, a bad
+   * reference, a second root, the depth limit), before any change but to
+   * the name tables: the general scan then reads the tag, and reports what
+   * is wrong with it.
+   *
+   * The tag is scanned first, its attributes kept as positions in `spans`;
+   * names are looked up and values sliced only once its '>' is found, so
+   * that a tag the fast path gives up on costs little more than the scan.
+   */
+  private fastStartTag(chunk: string, i: number): Scanned | -1 {
+    // the whole tag, '>' included, lies before n
+    const n = Math.min(chunk.length, i + this.fastTag)
+    let p = i
+    // progress: p increases up to n
+    while (p < n) {
+      const c = chunk.charCodeAt(p)
+      if (c === 0x3E || c === 0x2F || isSpace(c)) break
+      p++
+    }
+    if (p >= n) return -1
+    const nameEnd = p
+    const spans = this.spans
+    let count = 0
+    let selfClosing = false
+    let end = -1
+    // progress: each iteration moves p past an attribute's closing quote,
+    // or sets end (ending the loop), or returns
+    while (end < 0) {
+      while (p < n && isSpace(chunk.charCodeAt(p))) p++
+      if (p >= n) return -1
+      const c = chunk.charCodeAt(p)
+      if (c === 0x3E) {
+        end = p
+        break
+      }
+      if (c === 0x2F) {
+        if (p + 1 >= n || chunk.charCodeAt(p + 1) !== 0x3E) return -1
+        selfClosing = true
+        end = p + 1
+        break
+      }
+      if (count >= this.fastAttributes) return -1
+      // the name, up to '=' or a space (a quote, '/' or '>' in it fails the
+      // name check below)
+      const a = p
+      // progress: p increases up to n
+      while (p < n) {
+        const d = chunk.charCodeAt(p)
+        if (d === 0x3D || isSpace(d)) break
+        p++
+      }
+      const b = p
+      while (p < n && isSpace(chunk.charCodeAt(p))) p++
+      if (b === a || p >= n || chunk.charCodeAt(p) !== 0x3D) return -1
+      p++
+      while (p < n && isSpace(chunk.charCodeAt(p))) p++
+      const quote = p < n ? chunk.charCodeAt(p) : 0
+      if (quote !== 0x22 && quote !== 0x27) return -1
+      const v = ++p
+      // a '&' or a control character (tab, LF and CR among them) means the
+      // value needs normalizing and decoding
+      let special = 0
+      // progress: p increases up to n
+      while (p < n) {
+        const d = chunk.charCodeAt(p)
+        if (d === quote) break
+        if (d === 0x26 || d <= 0x0D) special = 1
+        p++
+      }
+      if (p >= n) return -1
+      const at = 5 * count++
+      spans[at] = a
+      spans[at + 1] = b
+      spans[at + 2] = v
+      spans[at + 3] = p
+      spans[at + 4] = special
+      // past the closing quote
+      p++
+    }
+    if (this.phase === "Epilog" || this.stack.length >= this.limits.maxXmlDepth) return -1
+    const element = this.elementName(chunk, i, nameEnd)
+    if (element === undefined) return -1
+    let attributes: XmlAttributes = NO_ATTRIBUTES
+    if (count > 0) {
+      const list: Array<readonly [string, string]> = []
+      // progress: k increases up to count (at most fastAttributes)
+      for (let k = 0; k < count; k++) {
+        const at = 5 * k
+        const name = this.attributeName(chunk, spans[at]!, spans[at + 1]!)
+        if (name === undefined) return -1
+        // progress: j increases up to k
+        for (let j = 0; j < k; j++) if (list[j]![0] === name) return -1
+        const raw = chunk.slice(spans[at + 2]!, spans[at + 3]!)
+        const value = spans[at + 4] === 0 ? raw : this.decode(normalizeAttribute(raw), this.markupStart)
+        if (typeof value !== "string") return -1
+        list.push([name, value])
+      }
+      attributes = list
+    }
+    // the work the general scan counts: the scan to the '>', then the tag again
+    this.work += 2 * (end - i) + 1
+    this.fastTags++
+    return this.openElement(element, attributes, selfClosing) ?? end + 1
+  }
+
+  /** Opens an element whose start tag is read and checked: the handler's `open`, and what it asks for. */
+  private openElement(element: Name, attributes: XmlAttributes, selfClosing: boolean): Status {
     this.phase = "Root"
-    this.stack.push(qname)
+    this.stack.push(element)
     if (this.skipAt === 0) {
-      const error = this.handler.open(localName(qname), attributes, this)
+      const error = this.handler.open(element.local, attributes, this)
       const request = this.request
       this.request = "none"
       if (error !== undefined) return error
@@ -705,21 +972,47 @@ export class XmlTokenizer implements XmlElement {
         this.collectedLength = this.requestPrior
       } else if (request === "omit" && this.omitAt === 0) this.omitAt = this.stack.length
     }
-    return selfClosing ? this.closeElement(qname) : undefined
+    return selfClosing ? this.closeElement() : undefined
   }
 
   /** An end tag: `src[from, to)` is everything between its '<' and '>', starting with '/'. */
   private endTag(src: string, from: number, to: number): Status {
-    const qname = src.slice(from + 1, to).trim()
     const top = this.stack[this.stack.length - 1]
+    // the usual end tag, the open element's name alone, is matched in place
+    if (top !== undefined && to - from - 1 === top.qname.length && src.startsWith(top.qname, from + 1)) {
+      return this.closeElement()
+    }
+    const qname = src.slice(from + 1, to).trim()
     if (top === undefined) return this.malformed(`end tag </${qname}> without a start tag`, this.markupStart)
-    if (top !== qname) return this.malformed(`end tag </${qname}> does not match <${top}>`, this.markupStart)
-    return this.closeElement(qname)
+    if (top.qname !== qname) return this.malformed(`end tag </${qname}> does not match <${top.qname}>`, this.markupStart)
+    return this.closeElement()
   }
 
-  private closeElement(qname: string): Status {
+  /**
+   * An end tag within the piece written `</name>`, `name` that of the open
+   * element and shorter than `fastTag`, closes it in place; `i` is at its
+   * '/'. Returns the position after its '>', or the handler's error. Else
+   * -1, before any change: the general scan reads the tag.
+   */
+  private fastEndTag(chunk: string, i: number): Scanned | -1 {
+    const top = this.stack[this.stack.length - 1]
+    if (top === undefined) return -1
+    const qname = top.qname
+    // (so the tag's one part, `/name`, is within maxStringLength, as fastTag is)
+    if (qname.length >= this.fastTag) return -1
+    const gt = i + 1 + qname.length
+    // (NaN past the piece's end)
+    if (chunk.charCodeAt(gt) !== 0x3E || !sameAt(chunk, i + 1, qname)) return -1
+    // the work the general scan counts: the scan to the '>', then the tag again
+    this.work += 2 * (gt - i) + 1
+    this.fastTags++
+    return this.closeElement() ?? gt + 1
+  }
+
+  /** Closes the open element. */
+  private closeElement(): Status {
     const depth = this.stack.length
-    this.stack.pop()
+    const element = this.stack.pop()!
     if (this.stack.length === 0) this.phase = "Epilog"
     if (this.skipAt !== 0) {
       if (depth === this.skipAt) this.skipAt = 0
@@ -733,7 +1026,44 @@ export class XmlTokenizer implements XmlElement {
       parts.length = 0
       this.collectAt = 0
     }
-    return this.handler.close(localName(qname), text)
+    return this.handler.close(element.local, text)
+  }
+
+  /** The element name `src[from, to)`, if it is a valid name. */
+  private elementName(src: string, from: number, to: number): Name | undefined {
+    const slot = nameSlot(src, from, to)
+    if (slot >= 0) {
+      const known = ELEMENT_NAMES[slot]
+      // (the slot fixes the length: a name there is as long as the range)
+      if (known !== undefined && sameAt(src, from, known.qname)) return known
+    }
+    const qname = src.slice(from, to)
+    if (!isName(qname)) return undefined
+    if (slot < 0) return { qname, local: localName(qname) }
+    const owned = own(qname)
+    const name: Name = { qname: owned, local: localName(owned) }
+    ELEMENT_NAMES[slot] = name
+    return name
+  }
+
+  /**
+   * The attribute name `src[from, to)` (no XML space at either end),
+   * trimmed as the general scan does, if it is a valid name.
+   */
+  private attributeName(src: string, from: number, to: number): string | undefined {
+    const slot = nameSlot(src, from, to)
+    if (slot >= 0) {
+      const known = ATTRIBUTE_NAMES[slot]
+      if (known !== undefined && sameAt(src, from, known)) return known
+    }
+    // `String.prototype.trim` takes more than XML spaces (U+00A0, for one);
+    // the name is cached only if it is the range itself
+    const qname = src.slice(from, to).trim()
+    if (!isName(qname)) return undefined
+    if (slot < 0 || qname.length !== to - from) return qname
+    const owned = own(qname)
+    ATTRIBUTE_NAMES[slot] = owned
+    return owned
   }
 
   /** Decodes entities and character references; or the error, if one is invalid. */
@@ -747,25 +1077,21 @@ export class XmlTokenizer implements XmlElement {
       // (linear: on success the scan continues after ';', on failure it stops)
       const semi = raw.indexOf(";", amp + 1)
       if (semi < 0) return this.malformed("bad entity reference", offset)
-      const name = raw.slice(amp + 1, semi)
+      const length = semi - amp - 1
+      const first = raw.charCodeAt(amp + 1)
       let ch: string | undefined
-      if (name === "lt") ch = "<"
-      else if (name === "gt") ch = ">"
-      else if (name === "amp") ch = "&"
-      else if (name === "quot") ch = "\""
-      else if (name === "apos") ch = "'"
-      else if (name.charCodeAt(0) === 0x23) {
-        const hex = name.charCodeAt(1) === 0x78 || name.charCodeAt(1) === 0x58
-        // leading zeros are allowed in any number (&#00000065; is "A")
-        const digits = name.slice(hex ? 2 : 1).replace(/^0+(?=.)/, "")
-        const valid = hex ? /^[0-9A-Fa-f]{1,6}$/.test(digits) : /^[0-9]{1,7}$/.test(digits)
-        const code = valid ? Number.parseInt(digits, hex ? 16 : 10) : -1
+      if (length === 2 && raw.charCodeAt(amp + 2) === 0x74) ch = first === 0x6C ? "<" : first === 0x67 ? ">" : undefined
+      else if (length === 3 && first === 0x61 && raw.charCodeAt(amp + 2) === 0x6D && raw.charCodeAt(amp + 3) === 0x70) ch = "&"
+      else if (length === 4 && raw.startsWith("quot", amp + 1)) ch = "\""
+      else if (length === 4 && raw.startsWith("apos", amp + 1)) ch = "'"
+      else if (first === 0x23) {
+        const code = characterReference(raw, amp + 2, semi)
         if (
           code === 0x9 || code === 0xA || code === 0xD || (code >= 0x20 && code <= 0xD7FF) ||
           (code >= 0xE000 && code <= 0xFFFD) || (code >= 0x10000 && code <= 0x10FFFF)
         ) ch = String.fromCodePoint(code)
       }
-      if (ch === undefined) return this.malformed(`unknown or invalid entity &${name.slice(0, 12)};`, offset)
+      if (ch === undefined) return this.malformed(`unknown or invalid entity &${raw.slice(amp + 1, Math.min(semi, amp + 13))};`, offset)
       parts.push(raw.slice(from, amp), ch)
       from = semi + 1
       amp = raw.indexOf("&", from)
