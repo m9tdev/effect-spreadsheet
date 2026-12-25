@@ -244,6 +244,16 @@ describe("fixed record layouts", () => {
     const f = new FixedReader().fixed(buffer.subarray(3, 15), 12)!
     expect([f.f64(0), f.u32(8)]).toEqual([1e300, 7])
   })
+
+  it("a reader pointed at records in other buffers, and at other offsets, reads each one's own float", () => {
+    const reader = new FixedReader()
+    const first = new Uint8Array([...f64(1.5), ...f64(-3)])
+    const second = new Uint8Array([7, ...f64(2.75), 7])
+    expect(reader.fixed(first, 8)!.f64(0)).toBe(1.5)
+    expect(reader.fixed(second.subarray(1), 8)!.f64(0)).toBe(2.75)
+    expect(reader.fixed(first.subarray(8), 8)!.f64(0)).toBe(-3)
+    expect(reader.fixed(second, 9)!.f64(1)).toBe(2.75)
+  })
 })
 
 describe("biff12 strings", () => {

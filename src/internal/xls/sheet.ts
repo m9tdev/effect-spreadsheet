@@ -583,6 +583,8 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
   /** The current row's next noted STRING (0 for none; see `formulaString`). */
   let note = 0
   const fields = new FixedReader()
+  /** One reader for every row's range of records, pointed at each in turn. */
+  let reader: SubstreamReader | undefined
   const row = new RowCells([])
   /** The rows taken so far are complete after this offset: the most of theirs. */
   let completeAt = -1
@@ -724,7 +726,8 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
     if ((flags & RANGED) !== 0) {
       // the row's records that came together: cell records of other rows
       // don't come between them, other records may (embedded substreams too)
-      const reader = new SubstreamReader(stream, part, index.start[slot]!, index.end[slot]!)
+      if (reader === undefined) reader = new SubstreamReader(stream, part, index.start[slot]!, index.end[slot]!)
+      else reader.rewind(index.start[slot]!, index.end[slot]!)
       for (let record = reader.read(); record !== undefined; record = reader.read()) {
         if (record instanceof MalformedFile) return record
         tally.steps++
