@@ -12,9 +12,10 @@
  * true and false swapped, a guard's `return`/`break`/`continue` dropped.
  *
  * Run: node scripts/mutants.ts [--base <ref>] [--max N] [--jobs N]
- *        [--timeout S] [--only <path substring>]
+ *        [--timeout S] [--only <path substring>] [--list]
  *      (defaults: main, 40 mutants spread over the changed lines, 3 jobs,
- *       300 s per test run; a run past the timeout counts as caught.)
+ *       300 s per test run; a run past the timeout counts as caught;
+ *       --list prints the mutants it would test and stops.)
  * Exit code 1 when a mutant survives. Each job uses its own detached
  * worktree of HEAD in the system temp folder, removed at the end; commit
  * first, since uncommitted changes are not tested.
@@ -94,10 +95,28 @@ for (const { file, line } of changed) {
     }
   }
 }
-// spread the picks over all candidates, so every part of the change gets some
-const step = Math.max(1, all.length / max)
-const picked = all.length <= max ? all : Array.from({ length: max }, (_, i) => all[Math.floor(i * step)]!)
+// Take one mutant of every changed line before a second of any, so every
+// part of the change gets some; with more lines than picks, spread the
+// picks over the lines.
+const rank = new Map<string, number>()
+const ordered = all
+  .map((m) => {
+    const key = `${m.file}:${m.line}`
+    const n = rank.get(key) ?? 0
+    rank.set(key, n + 1)
+    return { m, n }
+  })
+  .sort((a, b) => a.n - b.n)
+  .map(({ m }) => m)
+const step = rank.size / max
+const picked = rank.size <= max
+  ? ordered.slice(0, max)
+  : Array.from({ length: max }, (_, i) => ordered[Math.floor(i * step)]!)
 console.log(`${changed.length} changed src lines (${moved} moved unchanged from ${baseRef}, skipped), ${all.length} candidate mutants, testing ${picked.length}`)
+if (args.includes("--list")) {
+  for (const m of picked) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
+  process.exit(0)
+}
 if (picked.length === 0) process.exit(0)
 
 const head = sh(here, "git", "rev-parse", "HEAD").trim()

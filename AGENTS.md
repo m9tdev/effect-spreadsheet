@@ -107,7 +107,7 @@ the branch head before you call a change ready, and before you review one.
    "0 differences", "fails at least one test", "no slower". When you write
    a number, name the command that gave it, in-repo where you can. A
    sentence your own check shows false is a blocker; reword it or fix the
-   code.
+   code. A number with no command, or one you can't re-run, is a note.
 
 What is not a blocker: a behaviour difference that the PR lists as
 intended; a claim you could not re-run (its evidence is outside the repo, or
