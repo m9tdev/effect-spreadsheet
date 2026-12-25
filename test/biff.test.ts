@@ -263,6 +263,27 @@ describe("biff substream reader", () => {
     expect(reader.read()).toMatchObject({ _tag: "MalformedFile", offset: 10 })
   })
 
+  it("records kept past the next read keep their own type, offset and data, read in place", () => {
+    const stream = concat([record(0x0203, [1, 2, 3]), record(0x0201, []), record(0x027E, [4, 5, 6, 7]), record(0x000A, [8])])
+    const reader = new SubstreamReader(stream, "Workbook")
+    const kept: Array<BiffRecord> = []
+    // progress: every read moves the reader on, up to the end
+    for (let r = reader.read(); r !== undefined; r = reader.read()) {
+      if (r instanceof MalformedFile || r instanceof Embedded) throw new Error("expected a record")
+      kept.push(r)
+    }
+    expect(kept.map((r) => [r.type, r.offset, Array.from(r.data), r.start, r.end])).toEqual([
+      [0x0203, 0, [1, 2, 3], 4, 7],
+      [0x0201, 7, [], 11, 11],
+      [0x027E, 11, [4, 5, 6, 7], 15, 19],
+      [0x000A, 19, [8], 23, 24]
+    ])
+    const plain = new RecordReader(stream, "Workbook")
+    const first = nextOf(plain)
+    nextOf(plain)
+    expect([first.type, first.offset, Array.from(first.data)]).toEqual([0x0203, 0, [1, 2, 3]])
+  })
+
   it("rewind reads a range of the same bytes as a new reader would: outside any embedded substream, bounded by the bytes", () => {
     const stream = concat([
       record(NUMBER, [1]), // 0

@@ -21,16 +21,17 @@
  * @internal
  */
 import { LimitExceeded, MalformedFile } from "../../SpreadsheetError.ts"
+import { RecordView, type RecordBytes } from "../binary/layout.ts"
 
 export const CONTINUE = 0x003C
 export const BOF_BIFF5_8 = 0x0809
 export const EOF = 0x000A
 
-export interface BiffRecord {
+/** A record: its data is `bytes[start, end)` of the stream (see `RecordBytes`): `start` is `offset + 4`. */
+export interface BiffRecord extends RecordBytes {
   readonly type: number
   /** Offset of the record header in the stream. */
   readonly offset: number
-  readonly data: Uint8Array
 }
 
 export class RecordReader {
@@ -85,7 +86,7 @@ export class RecordReader {
     const at = this.offset
     const end = this.advance()
     if (typeof end !== "number") return end
-    return { type: this.view.getUint16(at, true), offset: at, data: this.bytes.subarray(at + 4, end) }
+    return new RecordView(this.view.getUint16(at, true), at, this.bytes, at + 4, end)
   }
 
   /**
@@ -196,7 +197,7 @@ export class SubstreamReader extends RecordReader {
       this.depth++
       return new Embedded(at, true)
     }
-    const record = { type, offset: at, data: this.bytes.subarray(at + 4, end) }
+    const record = new RecordView(type, at, this.bytes, at + 4, end)
     if (type === this.continued) {
       // progress: each iteration moves past one CONTINUE (advance moves the offset), or returns
       for (let next = this.advance(CONTINUE); next !== undefined; next = this.advance(CONTINUE)) {
@@ -216,7 +217,7 @@ export interface Bof {
 }
 
 /** Reads a BIFF5/8 BOF record's data; undefined if it is too short. */
-export const readBof = (record: BiffRecord): Bof | undefined => {
+export const readBof = (record: Pick<BiffRecord, "type" | "offset" | "data">): Bof | undefined => {
   if (record.type !== BOF_BIFF5_8 || record.data.length < 4) return undefined
   const view = new DataView(record.data.buffer, record.data.byteOffset, record.data.byteLength)
   return { version: view.getUint16(0, true), kind: view.getUint16(2, true) }

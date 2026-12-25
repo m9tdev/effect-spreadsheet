@@ -108,10 +108,10 @@ const boolValue: CellValue = (sink, f, at, column) => sink.add(Cell.boolean(colu
 const errorValue: CellValue = (sink, f, at, column) => sink.add(Cell.error(column, errorCode(f.u8(at))))
 const textOf = (read: StringRead, sink: CellSink, column: number, record: Biff12Record): SpreadsheetError | undefined =>
   read._tag === "Ok" ? sink.add(Cell.text(column, read.value)) : sink.unread(read, record)
-const textValue: CellValue = (sink, f, at, column, _style, record) =>
-  textOf(readWideString(f.data, at, sink.context.limits.maxStringLength), sink, column, record)
-const richValue: CellValue = (sink, f, at, column, _style, record) =>
-  textOf(readRichStr(f.data, at, sink.context.limits.maxStringLength), sink, column, record)
+const textValue: CellValue = (sink, _f, at, column, _style, record) =>
+  textOf(readWideString(record.data, at, sink.context.limits.maxStringLength), sink, column, record)
+const richValue: CellValue = (sink, _f, at, column, _style, record) =>
+  textOf(readRichStr(record.data, at, sink.context.limits.maxStringLength), sink, column, record)
 const sharedValue: CellValue = (sink, f, at, column, _style, record) => {
   // a shared string index
   const index = f.u32(at)
@@ -245,7 +245,7 @@ export class SheetRows implements CellSink {
   private openRow(record: Biff12Record): SpreadsheetError | undefined {
     const closed = this.rows.closeRow()
     if (closed !== undefined) return closed
-    const f = this.reader.fixed(record.data, ROW_HDR_MIN)
+    const f = this.reader.fixedIn(record, ROW_HDR_MIN)
     if (f === undefined) return malformed("truncated row header", this.context.part, record.offset)
     return this.rows.openRow(f.u32(0), (f.u16(10) & ROW_HIDDEN) !== 0, record)
   }
@@ -260,16 +260,16 @@ export class SheetRows implements CellSink {
     const rows = this.rows
     const start = rows.beginCell(record)
     if (start !== "read") return start === "skip" ? undefined : start
-    const data = record.data
-    // Cell: column u32 and style u24 (+ flags byte); the short forms have no column
+    // Cell: column u32 and style u24 (+ flags byte); the short forms have
+    // no column. Read in place: no view of the record is made
     const head = kind.short ? 4 : 8
-    const f = this.reader.fixed(data, head)
+    const f = this.reader.fixedIn(record, head)
     if (f === undefined) return this.truncated(record)
     const column = kind.short ? rows.nextColumn : f.u32(0)
     const style = f.u32(head - 4) & 0xFFFFFF
     const placed = rows.placeCell(column, record)
     if (placed !== undefined) return placed
-    if (data.length < kind.min) return this.truncated(record)
+    if (record.end - record.start < kind.min) return this.truncated(record)
     return kind.value(this, f, head, column, style, record)
   }
 
