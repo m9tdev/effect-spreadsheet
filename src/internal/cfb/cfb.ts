@@ -293,7 +293,8 @@ const bytesOf = ({ medium, sectors, size }: Extent): Result.Result<Uint8Array, M
   return Result.succeed(out)
 }
 
-const utf16 = new TextDecoder("utf-16le")
+// ignoreBOM: a leading U+FEFF is part of the name, not a byte-order mark
+const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true })
 
 /** Opens a compound file. The sectors it visits, opening and reading streams, go to `meter`. */
 export const open = (bytes: Uint8Array, limits: Limits, meter: Meter = noMeter): Result.Result<Cfb, CfbError> => {

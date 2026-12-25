@@ -115,7 +115,11 @@ export const inflateRawWeb: InflateRaw = (compressed) => {
     if (at < compressed.length) {
       const slice = compressed.subarray(at, Math.min(compressed.length, at + FEED_BYTES))
       at += slice.length
-      writer.write(slice as Uint8Array<ArrayBuffer>).then(settled, () => {}) // a failed write leaves `writing` set: no more input
+      // A stream takes only ArrayBuffer-backed chunks: a slice of a
+      // SharedArrayBuffer is rejected as bad data, so copy it first.
+      const buffer = slice.buffer
+      const chunk = buffer instanceof ArrayBuffer ? new Uint8Array(buffer, slice.byteOffset, slice.length) : new Uint8Array(slice)
+      writer.write(chunk).then(settled, () => {}) // a failed write leaves `writing` set: no more input
     } else {
       at = compressed.length + 1
       writer.close().then(settled, () => {})

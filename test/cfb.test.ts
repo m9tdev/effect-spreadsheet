@@ -73,6 +73,13 @@ describe("cfb: reading", () => {
     expect(sectors.total()).toBeLessThanOrEqual(3 * (bytes.length / 512))
   })
 
+  it("keeps a leading U+FEFF in a directory name, so the name does not match without it", () => {
+    const cfb = openOk(writeCfb([{ name: "\uFEFFWorkbook", data: pseudoRandom(600, 1) }]).bytes)
+    expect(cfb.entries.map((e) => e.path)).toEqual(["\uFEFFWorkbook"])
+    expect(cfb.find("Workbook")).toBeUndefined()
+    expect(readOk(cfb, "\uFEFFWorkbook")).toEqual(pseudoRandom(600, 1))
+  })
+
   it("a stream in consecutive sectors is a view of the file; a fragmented one is gathered", () => {
     const layout = writeCfb(SAMPLE)
     const contiguous = openOk(layout.bytes)
