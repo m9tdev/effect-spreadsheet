@@ -352,6 +352,20 @@ describe("xls globals: BOF version, sheets, SST", () => {
     expect(await texts(wb)).toEqual(["one", "two"])
   })
 
+  it("an SST cut inside a string stops there: its work goes with the strings present, not the declared count", async () => {
+    // the second string is cut after its header and 2 of its 5 characters
+    const cut = (declared: number) => X.record(0x00FC, [...X.u32(declared), ...X.u32(declared), ...X.xlString("one"), ...X.xlString("two12").slice(0, 5)])
+    const batchesFor = async (declared: number) => {
+      const batches = counter("batches")
+      const book = { globals: [cut(declared)], sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, 0), X.labelSst(0, 1, 0, 1)] }] }
+      const wb = await Effect.runPromise(metered(batches, Xls.read(X.xls(book))))
+      const exit = await Effect.runPromise(Effect.exit(Stream.runCollect(Workbook.rows(wb, 0))))
+      expect(JSON.stringify(failureOf(exit))).toContain("shared string 1 doesn't exist")
+      return batches.total()
+    }
+    expect(await batchesFor(1_000_000)).toBe(await batchesFor(2))
+  })
+
   it("an SST with more strings than its unique count keeps only the first `unique`: a later index doesn't exist", async () => {
     const extra = X.record(0x00FC, [...X.u32(3), ...X.u32(2), ...X.xlString("one"), ...X.xlString("two"), ...X.xlString("three")])
     const cells = (index: number) => [{ name: "S", records: [X.labelSst(0, 0, 0, 0), X.labelSst(0, 1, 0, index)] }]
