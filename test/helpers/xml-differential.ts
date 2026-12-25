@@ -18,14 +18,20 @@ const defaults = SpreadsheetLimits.defaults
  * - `requests`: it skips `<s>`, collects the text of `<t>`, leaves `<o>`'s
  *   text out of collected text and fails on `<e>`;
  * - `reader`: what the worksheet and shared-string readers ask for:
- *   collects `<t>`, `<v>` and `<f>`, skips `<extLst>`, leaves `<rPh>` out.
+ *   collects `<t>`, `<v>` and `<f>`, skips `<extLst>`, leaves `<rPh>` out;
+ * - `details`: what the sheet-details reader asks for: skips every `<c>`
+ *   (so its `<v>`, `<f>` and `<is>` are read as a skipped subtree) and
+ *   `<extLst>`;
+ * - `skipRoot`: skips the root element's every child, so that the whole
+ *   document below it is a skipped subtree.
  */
-export type HandlerMode = "events" | "requests" | "reader"
+export type HandlerMode = "events" | "requests" | "reader" | "details" | "skipRoot"
 
 /** A handler that records every call as a flat list of strings and numbers. */
 class Recorder implements XmlHandler {
   readonly log: Array<string | number> = []
   private readonly mode: HandlerMode
+  private depth = 0
   constructor(mode: HandlerMode) {
     this.mode = mode
   }
@@ -35,20 +41,29 @@ class Recorder implements XmlHandler {
     log.push("open", name, attributes.length)
     // progress: one attribute per iteration
     for (const [key, value] of attributes) log.push(key, value)
+    let skip = false
     if (this.mode === "requests") {
-      if (name === "s") element.skip()
+      if (name === "s") skip = true
       else if (name === "t") element.collect()
       else if (name === "o") element.omitText()
       else if (name === "e") return new MalformedFile({ format: "xml", reason: "the handler failed" })
     } else if (this.mode === "reader") {
       if (name === "t" || name === "v" || name === "f") element.collect()
-      else if (name === "extLst") element.skip()
+      else if (name === "extLst") skip = true
       else if (name === "rPh") element.omitText()
+    } else if (this.mode === "details") {
+      skip = name === "c" || name === "extLst"
+    } else if (this.mode === "skipRoot") {
+      skip = this.depth === 1
     }
+    // the depth counts the open elements whose close comes: a skipped one's doesn't
+    if (skip) element.skip()
+    else this.depth++
     return undefined
   }
 
   close = (name: string, text: string | undefined) => {
+    this.depth--
     this.log.push("close", name, text === undefined ? -1 : text.length, text ?? "")
     return undefined
   }
@@ -134,8 +149,8 @@ export const splitAt = (s: string, cuts: ReadonlyArray<number>): Array<string> =
 // Names that share a cache slot (the same length and (first + 5 * last
 // character) & 0x7F: a, á, š; ab, Wd), prefixes of each other (ro, row,
 // rows), with a prefix (x:c and x:v share their first characters), and the
-// `requests` handler's special ones.
-const NAMES = ["a", "á", "š", "ab", "Wd", "ac", "ro", "row", "rows", "x:row", "x:c", "x:v", "b", "s", "t", "o", "e"]
+// handlers' special ones.
+const NAMES = ["a", "á", "š", "ab", "Wd", "ac", "ro", "row", "rows", "x:row", "x:c", "x:v", "b", "s", "t", "o", "e", "c", "v", "f"]
 const VALUES = ["1", "", "a&amp;b", "x\ty", "l\nm", "c\r\nd", "x\ry", "&#9;", "&#10;", "&bad;", "&", "<", ">", "'", "\"", "é", "&lt;&gt;"]
 // (U+00A0 is not an XML space, but String.prototype.trim, used on attribute names, takes it)
 const SPACE = fc.constantFrom("", "", "", " ", "\t", "\n", "\r\n", "  ", "\u00A0")
@@ -184,4 +199,4 @@ export const LIMITS: fc.Arbitrary<Limits> = fc.oneof(
   }).map((small) => ({ ...defaults, ...small }))
 )
 
-export const HANDLER_MODE: fc.Arbitrary<HandlerMode> = fc.constantFrom("events", "requests", "reader")
+export const HANDLER_MODE: fc.Arbitrary<HandlerMode> = fc.constantFrom("events", "requests", "reader", "details", "skipRoot")
