@@ -8,6 +8,7 @@ import { Effect, Schema, Stream } from "effect"
 import { Cell } from "./Cell.ts"
 import { SheetNotFound, type SpreadsheetError } from "./SpreadsheetError.ts"
 import { mergeLimits } from "./internal/input.ts"
+import { boundedRows } from "./internal/rowChunks.ts"
 import { type LimitOverrides, type Limits } from "./SpreadsheetLimits.ts"
 
 /**
@@ -268,8 +269,9 @@ export const sheet = (workbook: Workbook, sheet: string | number): Effect.Effect
 }
 
 /**
- * Streams the rows of one sheet, in order. Rows come in bounded chunks, so
- * the event loop gets control back between them. Hidden rows are included
+ * Streams the rows of one sheet, in order. Rows come in bounded chunks (of
+ * about a thousand cells at most, or a single wider row), so the event loop
+ * gets control back between them. Hidden rows are included
  * (`hidden: true`). Invalid limit overrides are a defect.
  *
  * @since 0.1.0
@@ -283,7 +285,7 @@ export const rows = (
   const found = findSheet(workbook, sheet)
   if (found === undefined) return Stream.fail(new SheetNotFound({ sheet }))
   // suspend: invalid limit overrides (mergeLimits throws) die when the stream runs
-  return Stream.suspend(() => workbook[RowsSource](found, mergeLimits(workbook.limits, options?.limits)))
+  return boundedRows(Stream.suspend(() => workbook[RowsSource](found, mergeLimits(workbook.limits, options?.limits))))
 }
 
 /**
