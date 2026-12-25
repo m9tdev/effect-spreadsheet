@@ -28,18 +28,32 @@ import { CONTINUE } from "./records.ts"
 export const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true })
 
 /**
+ * A UTF-16 decoder in the platform's byte order, for 8-bit characters
+ * widened into a `Uint16Array` (whose bytes are in that order).
+ */
+const native = new TextDecoder(new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "utf-16le" : "utf-16be", { ignoreBOM: true })
+
+/**
  * "Compressed" (8-bit) characters are the low bytes of UTF-16 code units:
  * byte 0x80 is U+0080, not the windows-1252 euro sign (a TextDecoder with
  * "latin1" or "iso-8859-1" would be windows-1252, per the Encoding spec).
+ *
+ * Runs shorter than `WIDEN` go to `String.fromCharCode` as its arguments
+ * through `apply` (a spread would walk them through the iterator protocol,
+ * several times slower). Longer ones are widened into code units with one
+ * `set` and decoded as UTF-16, several times faster per byte than `apply`
+ * on long runs but slower on short ones. Every code unit a byte gives is a
+ * character of its own (none is a surrogate), so both give the same text.
  */
 export const compressed = (bytes: Uint8Array): string => {
-  let out = ""
-  // progress: k increases by up to 8192 per step up to bytes.length
-  for (let k = 0; k < bytes.length; k += 8192) {
-    out += String.fromCharCode(...bytes.subarray(k, Math.min(bytes.length, k + 8192)))
-  }
-  return out
+  if (bytes.length < WIDEN) return String.fromCharCode.apply(null, bytes as unknown as Array<number>)
+  const units = new Uint16Array(bytes.length)
+  units.set(bytes)
+  return native.decode(units)
 }
+
+/** The shortest run of 8-bit characters `compressed` widens and decodes, rather than passing to `String.fromCharCode`. */
+export const WIDEN = 256
 
 /**
  * The data of one logical record: a record's data, then the data of each
@@ -197,6 +211,22 @@ export class RecordCursor {
    * the text is "".
    */
   chars(count: number, highByte: boolean, decode = true): StringRead {
+    // the whole string inside the current segment, the usual case: one
+    // slice, as the loop below would read it in its one pass (nothing is
+    // held across a boundary, so a lone surrogate at the end is the
+    // decoder's U+FFFD there too). A read that ends a segment leaves the
+    // cursor at its end, not at the next one's start: characters that start
+    // after a boundary, behind its option byte, don't fit here.
+    const from = this.at
+    const size = count * (highByte ? 2 : 1)
+    if (from + size <= this.segmentEnd) {
+      const slice = this.bytes.subarray(from, from + size)
+      const text = decode ? (highByte ? utf16.decode(slice) : compressed(slice)) : ""
+      this.at += size
+      this.known -= size
+      this.read += size
+      return ok(text, this.read)
+    }
     let wide = highByte
     let left = count
     const parts: Array<string> = []
