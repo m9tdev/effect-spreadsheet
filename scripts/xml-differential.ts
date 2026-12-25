@@ -7,8 +7,10 @@
  *   `[Content_Types].xml`) of every zip file under the folders, in the
  *   pieces the reader feeds (its decoded slices of the inflated part), in
  *   1 KiB pieces, and in random pieces of 1 to 8192 characters; each with
- *   a handler that asks for nothing and with one that asks for what the
- *   sheet readers ask for (`reader`). Also prints how many attributes the
+ *   a handler that asks for nothing, one that asks for what the sheet
+ *   readers ask for (`reader`), one that skips cells as the sheet-details
+ *   reader does (`details`), and one that skips everything below the root
+ *   (`skipRoot`). Also prints how many attributes the
  *   start tags have, for the fast path's bound.
  * - `fuzz [CASES] [SEED]`: random and mutated XML-ish documents (default
  *   1 000 000 cases, seed 1), each whole and split at random places,
@@ -128,8 +130,8 @@ const corpus = async (dirs: ReadonlyArray<string>) => {
       // progress: one split per iteration (3)
       for (const [split, list] of splits) {
         const materialized = [...list]
-        // progress: one handler mode per iteration (2)
-        for (const mode of ["events", "reader"] as const) {
+        // progress: one handler mode per iteration (4)
+        for (const mode of ["events", "reader", "details", "skipRoot"] as const) {
           runs++
           const found = differ(materialized, limits, mode)
           if (found !== undefined) {

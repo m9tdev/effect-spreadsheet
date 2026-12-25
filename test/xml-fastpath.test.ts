@@ -278,4 +278,75 @@ describe("xml tokenizer fast paths", () => {
     expect(tokenizer.feed("</r>")).toBeUndefined()
     expect(held).toBeLessThan(8 * 1024 * 1024)
   })
+
+  describe("in a skipped subtree (the handler skips <s>), attributes and text are checked in place", () => {
+    const eight = { ...defaults, maxStringLength: 8 }
+
+    it("text and attributes no one reads still pass or fail as in the general scan", () => {
+      const { events, error } = same([`<r><s a="1" b="x&amp;y"><c d="&#9;" e="t\tab">a&lt;b\r\nc</c>plain</s>after</r>`])
+      expect(error).toBeUndefined()
+      // nothing of the subtree comes, and the text after it does
+      expect(events).toEqual([["open", "r", []], ["open", "s", [["a", "1"], ["b", "x&y"]]], ["text", "after"], ["close", "r", undefined]])
+      // a self-closing skipped element ends the skip at once
+      expect(same([`<r><s/>x<c/></r>`]).events).toEqual([["open", "r", []], ["open", "s", []], ["text", "x"], ["open", "c", []], ["close", "c", undefined], ["close", "r", undefined]])
+    })
+
+    it("maxStringLength bounds a text run, also one split across pieces", () => {
+      expect(same([`<r><s>12345678</s></r>`], eight).error).toBeUndefined()
+      expect(same([`<r><s>123456789</s></r>`], eight).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength", max: 8, actual: 9 })
+      expect(same([`<r><s><c>123456789</c></s></r>`], eight).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength", actual: 9 })
+      expect(same([`<r><s>12345`, `6789</s></r>`], eight).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength", actual: 9 })
+      expect(same([`<r><s>1234`, `5678</s></r>`], eight).error).toBeUndefined()
+      // a run that fails on its length doesn't get to its bad reference
+      expect(same([`<r><s>&bad;5678</s></r>`], eight).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength", actual: 9 })
+    })
+
+    it("a bad reference in text fails at the run's start, also split across pieces", () => {
+      expect(same([`<r><s>ab&bad;c</s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "unknown or invalid entity &bad;", offset: 6 })
+      expect(same([`<r><s><c/>x&amp</s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "bad entity reference", offset: 10 })
+      expect(same([`<r><s>a&am`, `p;b</s></r>`]).error).toBeUndefined()
+      expect(same([`<r><s>a&ba`, `d;b</s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "unknown or invalid entity &bad;", offset: 6 })
+      // line ends are normalized before the reference is read, so its name in the reason is the same
+      expect(same([`<r><s>&#\r\n;</s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "unknown or invalid entity &#\n;", offset: 6 })
+      // a run that ends the input isn't a whole run: it fails at the end
+      expect(same([`<r><s>&bad;`]).error).toMatchObject({ _tag: "MalformedFile", reason: "unknown or invalid entity &bad;", offset: 6 })
+    })
+
+    it("a bad reference, a bad name or a duplicate in an attribute fails at its tag", () => {
+      expect(same([`<r><s><a b="&bad;"/></s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "unknown or invalid entity &bad;", offset: 6 })
+      expect(same([`<r><s><a b="1" c="x&amp"/></s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "bad entity reference", offset: 6 })
+      expect(same([`<r><s><a 1b="1"/></s></r>`]).error).toMatchObject({ _tag: "MalformedFile", reason: "bad attribute in <a>", offset: 6 })
+      for (const doc of [`<r><s><a b="1" b="2"/></s></r>`, `<r><s><a b="&amp;" c='2' b="3"></a></s></r>`, `<r><s><a b="1" b="&bad;"/></s></r>`]) {
+        expect(same([doc]).error, doc).toMatchObject({ _tag: "MalformedFile", reason: "duplicate attribute b in <a>", offset: 6 })
+      }
+      // the names of one tag don't count as duplicates in the next
+      expect(same([`<r><s><a b="1" c="2"/><a c="3" b="4"/></s></r>`]).error).toBeUndefined()
+      const eighth = `<r><s><a${Array.from({ length: 7 }, (_, k) => ` k${k}="1"`).join("")} k3="2"/></s></r>`
+      expect(same([eighth]).error).toMatchObject({ _tag: "MalformedFile", reason: "duplicate attribute k3 in <a>", offset: 6 })
+    })
+
+    it("the fast path reads short tags with attributes in a skipped subtree", () => {
+      const skipping: XmlHandler = {
+        open: (name, _, element) => {
+          if (name === "s") element.skip()
+          return undefined
+        },
+        close: () => undefined
+      }
+      const tokenizer = new XmlTokenizer(skipping, defaults)
+      expect(tokenizer.feed(`<r><s><c a="1" b="2"/><c a="&amp;" t='x'><v>1</v></c></s></r>`)).toBeUndefined()
+      expect(tokenizer.end()).toBeUndefined()
+      // r, s, both c, v and the end tags of v, c, s and r
+      expect(tokenizer.fastTagsRead).toBe(9)
+    })
+
+    it("the depth, attribute and length limits stop at the same tag", () => {
+      const l = { ...defaults, maxXmlDepth: 3 }
+      expect(same(["<r><s><c/></s></r>"], l).error).toBeUndefined()
+      expect(same(["<r><s><c><d x=\"1\"/></c></s></r>"], l).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxXmlDepth", max: 3, actual: 4 })
+      const two = { ...defaults, maxXmlAttributes: 2 }
+      expect(same([`<r><s><a x="1" y="2" z="3"/></s></r>`], two).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxXmlAttributes", max: 2, actual: 3 })
+      expect(same([`<r><s><a b="123456789"/></s></r>`], eight).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength", actual: 9 })
+    })
+  })
 })
