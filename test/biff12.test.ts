@@ -310,6 +310,41 @@ describe("fixed record layouts", () => {
     expect(reader.fixed(buffer.subarray(15), 2)!.u16(0)).toBe(0x1234)
   })
 
+  it("a read at any integer offset, inside a record or past either end of it, gives what a view of just the record gives, never a neighbour's byte", () => {
+    // what a reader over a view of just the record gives: undefined outside it, so 0 inside a wider read
+    const onView = (d: Uint8Array) => ({
+      u8: (at: number) => d[at],
+      u16: (at: number) => d[at]! | (d[at + 1]! << 8),
+      i32: (at: number) => d[at]! | (d[at + 1]! << 8) | (d[at + 2]! << 16) | (d[at + 3]! << 24),
+      f64: (at: number) => {
+        const b = new Uint8Array(8)
+        // progress: k up to 8
+        for (let k = 0; k < 8; k++) b[k] = d[at + k] ?? 0
+        return new DataView(b.buffer).getFloat64(0, true)
+      }
+    })
+    fc.assert(
+      fc.property(
+        fc.uint8Array({ minLength: 0, maxLength: 24 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.oneof(fc.integer({ min: -12, max: 36 }), fc.integer()),
+        (data, before, after, at) => {
+          // the record between neighbours of 0xA5 bytes, read in place and as its own view
+          const buffer = new Uint8Array(before + data.length + after).fill(0xA5)
+          buffer.set(data, before)
+          const record = { bytes: buffer, start: before, end: before + data.length, data: buffer.subarray(before, before + data.length) }
+          const want = onView(data.slice())
+          for (const f of [new FixedReader().fixedIn(record, 0)!, new FixedReader().fixed(record.data, 0)!]) {
+            expect([f.u8(at), f.u16(at), f.i32(at), f.u32(at), f.f64(at)])
+              .toEqual([want.u8(at), want.u16(at), want.i32(at), want.i32(at) >>> 0, want.f64(at)])
+          }
+        }
+      ),
+      { numRuns: 1000 }
+    )
+  })
+
   it("reads a record's own bytes when it is a view inside a larger buffer", () => {
     const buffer = new Uint8Array([9, 9, 9, ...f64(1e300), ...u32(7), 9, 9])
     const f = new FixedReader().fixed(buffer.subarray(3, 15), 12)!
