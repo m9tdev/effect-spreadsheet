@@ -18,14 +18,18 @@
  *   entries, however small each one is, can't add up past the budget. A
  *   read may be given other limits than the archive's: its budget comes
  *   from them, checked against the same archive-wide total.
- *   The CRC-32 is checked at the end. Decompression only runs as far as
- *   the stream is read.
+ *   The CRC-32 is checked at the end of a read, until one read of the
+ *   entry has gone to its end with its size and CRC-32 both right: later
+ *   reads of that entry skip the CRC-32 (the archive's bytes must not
+ *   change while it is open), while sizes and limits are still checked on
+ *   every read. A read that fails, or is stopped early, checks nothing for
+ *   later reads. Decompression only runs as far as the stream is read.
  * - A read emits one slice of at most `SLICE_BYTES` per pull, after a
  *   yield to the event loop, whatever size the decompressor's output
  *   comes in: the readers of an entry's bytes do no slicing or yielding of
- *   their own. Limits and the CRC-32 are applied to each decompressed (or,
- *   for stored entries, `SLICE_BYTES`) piece as it is taken, before its
- *   slices are emitted.
+ *   their own. Limits and the CRC-32 (when it is checked) are applied to
+ *   each decompressed (or, for stored entries, `SLICE_BYTES`) piece as it
+ *   is taken, before its slices are emitted.
  *
  * @internal
  */
@@ -86,7 +90,9 @@ export interface Archive {
   readonly find: (name: string) => LocatedEntry | undefined
   /**
    * The entry's uncompressed bytes, one slice of at most `SLICE_BYTES`
-   * per pull, each after a yield. Re-runnable. `reader` is who reads it
+   * per pull, each after a yield. Re-runnable: the archive's bytes must not
+   * change between reads, since the CRC-32 is checked only until one read
+   * has matched it. `reader` is who reads it
    * (see `ReaderKey`); `limits` (default: the archive's) set this read's
    * inflate budget.
    */
@@ -283,11 +289,25 @@ const archive = (
     return undefined
   }
 
-  const finish = (entry: LocatedEntry, size: number, crc: number): SpreadsheetError | undefined => {
+  /**
+   * The entries one read has gone through to the end of with their size and
+   * CRC-32 right. The bytes don't change, so later reads of these skip the
+   * CRC-32 (sizes and limits are still checked on every read).
+   */
+  const checked = new Set<LocatedEntry>()
+
+  /**
+   * Checks a read that reached the end: its size, and its CRC-32 unless
+   * `crc` is undefined (the entry was already checked). A read that passes
+   * both marks the entry checked.
+   */
+  const finish = (entry: LocatedEntry, size: number, crc: number | undefined): SpreadsheetError | undefined => {
     if (size !== entry.uncompressedSize) {
       return malformed(`entry is ${size} bytes, its directory says ${entry.uncompressedSize}`, entry.name)
     }
+    if (crc === undefined) return undefined
     if (crc !== entry.crc32) return malformed("CRC-32 mismatch", entry.name)
+    checked.add(entry)
     return undefined
   }
 
@@ -321,6 +341,8 @@ const archive = (
     return Stream.fromChannel(Channel.fromTransform((_, scope: Scope.Scope) =>
       Effect.gen(function*() {
         let size = 0
+        // decided as the read starts: an entry checked by an earlier read skips the CRC-32
+        const checkCrc = !checked.has(entry)
         let crc = CRC32_START
         let done = false
         const inflater = kind === "deflate" ? inflate(data) : undefined
@@ -360,7 +382,7 @@ const archive = (
             if (chunk === undefined) {
               done = true
               inflater?.cancel()
-              const error = finish(entry, size, crc32Final(crc))
+              const error = finish(entry, size, checkCrc ? crc32Final(crc) : undefined)
               if (error !== undefined) return yield* Effect.fail(error)
               continue // done: the next iteration ends the stream
             }
@@ -373,7 +395,7 @@ const archive = (
               inflater?.cancel()
               return yield* Effect.fail(error)
             }
-            crc = crc32Update(crc, chunk)
+            if (checkCrc) crc = crc32Update(crc, chunk)
             piece = chunk
             pieceAt = 0
           }
