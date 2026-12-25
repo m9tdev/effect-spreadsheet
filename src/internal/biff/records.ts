@@ -42,7 +42,7 @@ export class RecordReader {
   protected readonly view: DataView
   private readonly part: string
   /** Where reading stops: no record may run past it. */
-  readonly end: number
+  end: number
 
   constructor(bytes: Uint8Array, part: string, offset = 0, end = bytes.length) {
     this.bytes = bytes
@@ -162,6 +162,16 @@ export class SubstreamReader extends RecordReader {
   constructor(bytes: Uint8Array, part: string, offset = 0, end = bytes.length, continued = -1) {
     super(bytes, part, offset, end)
     this.continued = continued
+  }
+
+  /**
+   * Points the reader at the records in [offset, end) of the same bytes,
+   * outside any embedded substream: reading them as a new reader would.
+   */
+  rewind(offset: number, end: number): void {
+    this.offset = offset
+    this.end = Math.min(end, this.bytes.length)
+    this.depth = 0
   }
 
   /** The next record of this substream, or an embedded substream's; undefined at the end of the stream. */
