@@ -121,14 +121,18 @@ export const parsePath = (path: string): ReadonlyArray<readonly [name: string, a
   return steps
 }
 
-/** The tokenizer handler that applies `rules`. Make one per part read: it holds the open elements' states. */
-export const rulesHandler = (rules: XmlRules): XmlHandler => {
-  const forbid = Object.entries(rules.forbid ?? {})
-  const skip = rules.skip ?? []
-  const opaque = rules.opaque ?? []
-  const opens = Object.values(rules.on).map((rule) => rule.open)
-  const closes = Object.values(rules.on).map((rule) => rule.close)
-  const paths = [...forbid.map(([path]) => path), ...skip, ...opaque, ...Object.keys(rules.on)]
+/** The step tables of a list of paths, as `rulesHandler` matches with them. */
+interface Compiled {
+  readonly start: number
+  readonly names: ReadonlyArray<string>
+  readonly keys: ReadonlyArray<number>
+  readonly nexts: ReadonlyArray<number>
+  readonly ends: ReadonlyArray<number>
+  readonly anyDepth: number
+}
+
+/** Builds the step tables of `paths` (forbid paths first, then skip, opaque and `on` paths). */
+const compile = (paths: ReadonlyArray<string>): Compiled => {
   if (paths.length > MAX_STEPS) throw new Error(`XML rules: more than ${MAX_STEPS} paths`)
   const steps: Array<Step> = []
   /** The steps by their place: the step before (-1: the document), then `//` or `/`, then the name. */
@@ -152,15 +156,60 @@ export const rulesHandler = (rules: XmlRules): XmlHandler => {
     }
     steps[before]!.ends |= 1 << path
   }
-  // the steps as columns: their names, their next steps and ended paths, and the `//` ones as a mask
-  const names = steps.map((step) => step.name)
-  // a cheap first test before the names are compared: length and first character
-  const keys = steps.map((step) => step.name.length * 0x10000 + step.name.charCodeAt(0))
-  const nexts = steps.map((step) => step.next)
-  const ends = steps.map((step) => step.ends)
   let anyDepth = 0
   // progress: k increases up to steps.length
   for (let k = 0; k < steps.length; k++) if (steps[k]!.anyDepth) anyDepth |= 1 << k
+  return {
+    start,
+    // the steps as columns: their names, their next steps and ended paths, and the `//` ones as a mask
+    names: steps.map((step) => step.name),
+    // a cheap first test before the names are compared: length and first character
+    keys: steps.map((step) => step.name.length * 0x10000 + step.name.charCodeAt(0)),
+    nexts: steps.map((step) => step.next),
+    ends: steps.map((step) => step.ends),
+    anyDepth
+  }
+}
+
+/**
+ * The step tables built so far, by their path list. A reader makes a new
+ * handler for every part it reads (a workbook with many small sheets makes
+ * two per sheet: rows and details), and building the tables was a real
+ * part of the cost of a small part; the tables depend only on the paths,
+ * so handlers with the same paths share them. They are never changed once
+ * built: each handler keeps its own state (per depth) and its own rules.
+ *
+ * Bounded: the readers' paths are fixed in the code, so they make only a
+ * few distinct lists. At `MAX_COMPILED` lists, a new list's tables are
+ * built for its handler and not kept, so rules built at run time (with
+ * paths from the input, say) can't grow the cache.
+ */
+const compiled = new Map<string, Compiled>()
+export const MAX_COMPILED = 64
+
+/** How many path lists' tables are kept (for tests). */
+export const compiledCount = (): number => compiled.size
+
+/** Drops the kept tables (for tests that fill the cache: they restore it). */
+export const clearCompiled = (): void => compiled.clear()
+
+/** The tokenizer handler that applies `rules`. Make one per part read: it holds the open elements' states. */
+export const rulesHandler = (rules: XmlRules): XmlHandler => {
+  const forbid = Object.entries(rules.forbid ?? {})
+  const skip = rules.skip ?? []
+  const opaque = rules.opaque ?? []
+  const opens = Object.values(rules.on).map((rule) => rule.open)
+  const closes = Object.values(rules.on).map((rule) => rule.close)
+  const paths = [...forbid.map(([path]) => path), ...skip, ...opaque, ...Object.keys(rules.on)]
+  // the tables depend on the paths and their order only (which group a path
+  // is in only decides the masks below); JSON keeps the list unambiguous
+  const key = JSON.stringify(paths)
+  let tables = compiled.get(key)
+  if (tables === undefined) {
+    tables = compile(paths)
+    if (compiled.size < MAX_COMPILED) compiled.set(key, tables)
+  }
+  const { start, names, keys, nexts, ends, anyDepth } = tables
   const forbidden = (1 << forbid.length) - 1
   const skipped = ((1 << skip.length) - 1) << forbid.length
   const opaqued = ((1 << opaque.length) - 1) << (forbid.length + skip.length)
