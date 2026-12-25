@@ -269,9 +269,12 @@ export const sheet = (workbook: Workbook, sheet: string | number): Effect.Effect
 }
 
 /**
- * Streams the rows of one sheet, in order. Rows come in bounded chunks (of
- * about a thousand cells at most, or a single wider row), so the event loop
- * gets control back between them. Hidden rows are included
+ * Streams the rows of one sheet, in order. Rows come in bounded chunks, so
+ * the event loop gets control back between them. Where the runtime has no
+ * `setImmediate` (browsers), a chunk holds at most 1 024 cells (or one wider
+ * row), so that an application doing a few Effect operations per cell
+ * doesn't pile up Effect's own yields, which go through `setTimeout` there
+ * and get clamped. Hidden rows are included
  * (`hidden: true`). Invalid limit overrides are a defect.
  *
  * @since 0.1.0

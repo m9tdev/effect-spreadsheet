@@ -1,11 +1,9 @@
 /** Rows in chunks of a bounded number of cells, with a yield between the pieces of a cut chunk. */
 import { Effect, Stream } from "effect"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Csv from "../src/csv/index.ts"
-import { boundedRows, CHUNK_CELLS } from "../src/internal/rowChunks.ts"
-import * as Spreadsheet from "../src/Spreadsheet.ts"
+import { boundedRows, CHUNK_CELLS, cutsRowsFor } from "../src/internal/rowChunks.ts"
 import type { Row } from "../src/Workbook.ts"
-import * as Workbook from "../src/Workbook.ts"
 import { counter, metered } from "./helpers/meter.ts"
 
 /** A row with `cells` number cells. */
@@ -37,7 +35,7 @@ describe("boundedRows", () => {
     const wide = [next(250)]
     const tail = [next(30), next(30), next(30), next(30)]
     const upstream = [small, big, wide, tail]
-    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(...upstream), 100))
+    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(...upstream), 100, true))
 
     // the same rows, same order, nothing lost or repeated at a cut
     expect(chunks.flat()).toEqual(upstream.flat())
@@ -67,31 +65,66 @@ describe("boundedRows", () => {
     const before = Array.from({ length: 30 }, (_, k) => row(k, 10))
     const failing = Stream.concat(Stream.fromArrays(before), Stream.fail("boom" as const))
     const seen: Array<Row> = []
-    const exit = await Effect.runPromise(Effect.exit(Stream.runForEach(boundedRows(failing, 64), (r) => Effect.sync(() => void seen.push(r)))))
+    const exit = await Effect.runPromise(Effect.exit(Stream.runForEach(boundedRows(failing, 64, true), (r) => Effect.sync(() => void seen.push(r)))))
     expect(exit._tag).toBe("Failure")
     expect(seen).toEqual(before)
   })
 })
 
-describe("rows of the readers come in bounded chunks", () => {
+describe("where rows are cut", () => {
+  it("only where the runtime has no setImmediate", () => {
+    expect(cutsRowsFor({})).toBe(true)
+    expect(cutsRowsFor({ setImmediate: undefined })).toBe(true)
+    expect(cutsRowsFor({ setImmediate: () => {} })).toBe(false)
+    // Node has it: its rows come as the readers make them
+    expect(cutsRowsFor(globalThis)).toBe(false)
+  })
+
+  it("with cut off, the stream is passed on as it is", () => {
+    const rows = Stream.fromArrays([row(0, 5000)], [row(1, 5000)])
+    expect(boundedRows(rows, 100, false)).toBe(rows)
+  })
+})
+
+describe("rows of the readers come in bounded chunks where there is no setImmediate", () => {
   // 20 000 lines of 6 fields: a 64 KiB slice completes about 2 000 rows (12 000 cells)
   const line = (i: number) => `${i},b${i},c,${i * 2},e,f\n`
-  const text = Array.from({ length: 20_000 }, (_, i) => line(i)).join("")
-  const bytes = new TextEncoder().encode(text)
+  const bytes = new TextEncoder().encode(Array.from({ length: 20_000 }, (_, i) => line(i)).join(""))
   const bounded = (chunks: ReadonlyArray<ReadonlyArray<Row>>) =>
     chunks.every((chunk) => chunk.length === 1 || chunk.reduce((n, r) => n + cost(r), 0) <= CHUNK_CELLS)
 
-  it("Csv.rows", async () => {
-    const { chunks } = await chunksOf(Csv.rows(bytes) as Stream.Stream<Row>)
-    expect(chunks.flat().length).toBe(20_000)
-    expect(chunks.flat().map((r) => r.index)).toEqual(Array.from({ length: 20_000 }, (_, i) => i))
-    expect(bounded(chunks)).toBe(true)
+  /** The library loaded afresh in a runtime without setImmediate, as in a browser. */
+  const withoutSetImmediate = async () => {
+    vi.stubGlobal("setImmediate", undefined)
+    vi.resetModules()
+    return {
+      Csv: await import("../src/csv/index.ts"),
+      Spreadsheet: await import("../src/Spreadsheet.ts"),
+      Workbook: await import("../src/Workbook.ts")
+    }
+  }
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.resetModules()
   })
 
-  it("Workbook.rows", async () => {
-    const workbook = await Effect.runPromise(Spreadsheet.read(bytes))
-    const { chunks } = await chunksOf(Workbook.rows(workbook, 0) as Stream.Stream<Row>)
+  it("Csv.rows and Workbook.rows", async () => {
+    const lib = await withoutSetImmediate()
+    const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(effect)
+    const fromCsv = Array.from(await run(Stream.runCollect(Stream.chunks(lib.Csv.rows(bytes)))))
+    const workbook = await run(lib.Spreadsheet.read(bytes))
+    const fromWorkbook = Array.from(await run(Stream.runCollect(Stream.chunks(lib.Workbook.rows(workbook, 0)))))
+    for (const chunks of [fromCsv, fromWorkbook]) {
+      expect(chunks.flat().map((r) => r.index)).toEqual(Array.from({ length: 20_000 }, (_, i) => i))
+      expect(bounded(chunks)).toBe(true)
+      // cut: far more chunks than the 64 KiB slices (about 6)
+      expect(chunks.length).toBeGreaterThan(100)
+    }
+  })
+
+  it("in Node they come as the reader makes them: one chunk per 64 KiB slice", async () => {
+    const chunks = Array.from(await Effect.runPromise(Stream.runCollect(Stream.chunks(Csv.rows(bytes)))))
     expect(chunks.flat().length).toBe(20_000)
-    expect(bounded(chunks)).toBe(true)
+    expect(chunks.length).toBeLessThan(20)
   })
 })

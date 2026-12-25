@@ -85,8 +85,9 @@ export interface ReadOptions {
 /**
  * Streams the rows of delimited text. A `Uint8Array` is read in 64 KiB
  * pieces; a byte stream may be chunked anyhow (chunk boundaries may split
- * characters, quotes or CRLF). Rows come in bounded chunks, as from
- * `Workbook.rows`. The stream is re-runnable when the input is.
+ * characters, quotes or CRLF). Rows come in bounded chunks, cut by cells
+ * where the runtime has no `setImmediate`, as from `Workbook.rows`. The
+ * stream is re-runnable when the input is.
  *
  * @since 0.1.0
  * @category readers
