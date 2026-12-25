@@ -551,3 +551,78 @@ describe("zip archive: hostile input", () => {
     expect(Result.merge(open(farData, limits))).toMatchObject({ _tag: "MalformedFile", reason: "entry data out of bounds" })
   })
 })
+
+describe("zip archive: the CRC-32 is checked until one read matches it", () => {
+  const mismatch = { _tag: "MalformedFile", reason: "CRC-32 mismatch" }
+  /** A zip with one stored entry of several slices. */
+  const storedZip = () => buildZip([{ name: "big.bin", data: pseudoRandom(3 * SLICE_BYTES + 100), method: "store" }])
+  /** Flips one byte of the entry's data in the archive's own buffer. */
+  const corrupt = (zip: Uint8Array, entry: LocatedEntry) => {
+    const at = entry.data.start + 2 * SLICE_BYTES + 7
+    zip[at] = zip[at]! ^ 0xFF
+  }
+
+  it("a wrong CRC fails on every read, under every reader", async () => {
+    const zip = await buildZip([{ name: "crc.xml", data: enc("abc"), crc32: 12345 }])
+    const archive = openOk(zip)
+    const entry = archive.find("crc.xml")!
+    for (const reader of ["a", "a", "b", "a"]) {
+      expect(failureOf(await Effect.runPromise(Effect.exit(readAll(archive, entry, reader)))), reader).toMatchObject(mismatch)
+    }
+  })
+
+  it("after a read has matched it, later reads skip the CRC-32 (the bytes must not change)", async () => {
+    // The trade-off, shown by changing the buffer, which callers must not do:
+    // a fresh archive over the changed bytes catches it, the one that has
+    // already checked the entry does not.
+    const zip = await storedZip()
+    const archive = openOk(zip)
+    const entry = archive.find("big.bin")!
+    expect(Exit.isSuccess(await Effect.runPromise(Effect.exit(readAll(archive, entry, "a"))))).toBe(true)
+    corrupt(zip, entry)
+    expect(failureOf(await readAllExit(openOk(zip), "big.bin"))).toMatchObject(mismatch)
+    const again = await Effect.runPromise(Effect.exit(readAll(archive, entry, "b")))
+    expect(Exit.isSuccess(again) && again.value[2 * SLICE_BYTES + 7]).toBe(zip[entry.data.start + 2 * SLICE_BYTES + 7])
+  })
+
+  it("a read stopped early, or one that fails a limit, still leaves the CRC-32 to check", async () => {
+    const zip = await storedZip()
+    const archive = openOk(zip)
+    const entry = archive.find("big.bin")!
+    // stopped after its first slice
+    const first = await Effect.runPromise(Stream.runCollect(Stream.take(archive.read(entry, "a"), 1)))
+    expect(Array.from(first).length).toBe(1)
+    // stopped by a budget of about two slices, before its end
+    const tight = { ...limits, inflateFloorBytes: 2 * SLICE_BYTES + 10, maxInflateRatio: 0 }
+    expect(failureOf(await Effect.runPromise(Effect.exit(Stream.runDrain(archive.read(entry, "b", tight)))))).toMatchObject({ _tag: "LimitExceeded" })
+    corrupt(zip, entry)
+    expect(failureOf(await readAllExit(archive, "big.bin"))).toMatchObject(mismatch)
+  })
+
+  it("sizes are still checked on every read after the CRC-32 has matched", async () => {
+    // a fake inflater whose output changes from read to read
+    let output = enc("abc")
+    const fake: InflateRaw = () => {
+      let given = false
+      return {
+        next: async () => {
+          if (given) return undefined
+          given = true
+          return output
+        },
+        cancel: () => {}
+      }
+    }
+    const zip = await buildZip([{ name: "a.xml", data: enc("abc") }])
+    const archive = openOk(zip, limits, fake)
+    expect(Exit.isSuccess(await readAllExit(archive, "a.xml"))).toBe(true)
+    output = enc("ab")
+    expect(failureOf(await readAllExit(archive, "a.xml"))).toMatchObject({ _tag: "MalformedFile", reason: "entry is 2 bytes, its directory says 3" })
+    output = enc("abcd")
+    expect(String((failureOf(await readAllExit(archive, "a.xml")) as { reason: string }).reason)).toMatch(/past its declared size/)
+    // same size, other bytes: the CRC-32 isn't checked again
+    output = enc("abd")
+    const changed = await readAllExit(archive, "a.xml")
+    expect(Exit.isSuccess(changed) && new TextDecoder().decode(changed.value)).toBe("abd")
+  })
+})

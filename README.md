@@ -72,7 +72,9 @@ not from the workbook the rows were read from.
 The bytes passed to `read` stay in use after it returns: the workbook keeps views of them, not
 copies (XLSX and XLSB zip entries, a bare BIFF stream, and an XLS workbook stream laid out in consecutive
 sectors of its compound file), and sheets are read from them when their rows are. Don't change
-those bytes while the workbook is in use; pass a copy if the buffer is reused.
+those bytes while the workbook is in use; pass a copy if the buffer is reused. A zip entry's
+CRC-32 is checked only until one read of it has matched, so a later change to its bytes is not
+caught by the CRC-32.
 
 ## CSV behaviour
 
