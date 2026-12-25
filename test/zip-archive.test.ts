@@ -246,13 +246,14 @@ describe("zip archive: hostile input", () => {
   })
 
   it("a single-entry zip bomb stops just past the 64 MiB floor", async () => {
-    const zeros = new Uint8Array(96 * MiB)
+    // two chunks past the floor: a reader that doesn't stop inflates more than the bound below
+    const zeros = new Uint8Array(FLOOR + 2 * CHUNK)
     const zip = await buildZip([{ name: "bomb.xml", data: zeros }])
     expect(zip.length).toBeLessThan(200_000)
     const archive = openOk(zip)
     const error = await errorOf(archive, "bomb.xml")
     expect(error).toMatchObject({ _tag: "LimitExceeded", limit: "maxInflateRatio", max: 200 })
-    // work done: the budget plus at most one chunk, not 96 MiB
+    // work done: the budget plus at most one chunk, not the whole entry
     expect(archive.inflated.total()).toBeLessThanOrEqual(FLOOR + CHUNK)
   }, 60_000)
 

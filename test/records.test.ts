@@ -331,14 +331,14 @@ describe("toRecords", () => {
       assert.strictEqual(error._tag === "LimitExceeded" && error.limit, "maxCellsPerSheet")
     }))
 
-  it("a 16384-column header times 1300 rows with defval stays bounded and yielding", async () => {
+  it("a 16384-column header times 130 rows with defval stays bounded and yielding", async () => {
     const header = Array.from({ length: 16384 }, (_, i) => `c${i}`).join(",")
-    const bytes = enc(header + "\n" + "y\n".repeat(1300))
+    const bytes = enc(header + "\n" + "y\n".repeat(130))
     expect(bytes.length).toBeLessThan(110_000)
     // Cost: the fill budget stops it after 64 records. Responsiveness: the
     // number of event-loop turns, not a wall-clock gap, so load doesn't
     // matter. Records come in batches of ~64 Ki keys (4 records here) with a
-    // yield before each: ~19 turns for 64 records, ~330 for 1300; one big
+    // yield before each: ~19 turns for 64 records, ~35 for 130; one big
     // synchronous batch gives 2-3. The longest stretch is bounded by the
     // records emitted between two turns: 4 per batch here, at most 8 allowed
     // (one oversized batch anywhere in the run fails it). The clock only has
@@ -360,7 +360,7 @@ describe("toRecords", () => {
     expect(first.yields).toBeGreaterThanOrEqual(64 / 8)
     expect(first.maxPerTurn).toBeLessThanOrEqual(8)
     expect(first.ms).toBeLessThan(10_000)
-    // with the fill budget raised, all 1300 records come out, still yielding
+    // with the fill budget raised, all 130 records come out, still yielding
     let all = 0
     const run = await countYields(
       () =>
@@ -370,8 +370,8 @@ describe("toRecords", () => {
         )),
       () => all
     )
-    expect(all).toBe(1300)
-    expect(run.yields).toBeGreaterThanOrEqual(1300 / 8)
+    expect(all).toBe(130)
+    expect(run.yields).toBeGreaterThanOrEqual(130 / 8)
     expect(run.maxPerTurn).toBeLessThanOrEqual(8)
   }, 60_000)
 

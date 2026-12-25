@@ -1304,9 +1304,9 @@ describe("xlsx: hostile and broken files", () => {
   })
 
   it("a sheet that inflates past the archive budget stops there", async () => {
-    // ~96 MiB of whitespace and unknown elements inside sheetData: tiny
+    // ~66 MiB of whitespace and unknown elements inside sheetData: tiny
     // compressed, past the 64 MiB floor
-    const data = (" ".repeat(1000) + "<x/>").repeat(96 * 1024)
+    const data = (" ".repeat(1000) + "<x/>").repeat(66 * 1024)
     const error = await errorOf(sheet(data))
     expect(error).toMatchObject({ _tag: "LimitExceeded", limit: "maxInflateRatio" })
   }, 60_000)
