@@ -61,7 +61,14 @@ describe("boundedRows", () => {
     expect(turns).toBe(chunks.length - upstream.length)
   })
 
-  it("passes an upstream error on after the rows before it", async () => {
+  it("a piece may hold exactly the bound", async () => {
+    const exact = [row(0, 25), row(1, 25), row(2, 25), row(3, 25)]
+    const over = [row(4, 50), row(5, 50), row(6, 50)]
+    const { chunks } = await chunksOf(boundedRows(Stream.fromArrays(exact, over), 100, true))
+    expect(chunks.map((chunk) => chunk.map((r) => r.index))).toEqual([[0, 1, 2, 3], [4, 5], [6]])
+  })
+
+    it("passes an upstream error on after the rows before it", async () => {
     const before = Array.from({ length: 30 }, (_, k) => row(k, 10))
     const failing = Stream.concat(Stream.fromArrays(before), Stream.fail("boom" as const))
     const seen: Array<Row> = []
