@@ -28,3 +28,26 @@ export const SLICE_MIN_LENGTH = 13
  */
 export const ownedCopies = (values: ReadonlyArray<string>): Array<string> =>
   JSON.parse(JSON.stringify(values)) as Array<string>
+
+/**
+ * Whether `values`, completed in a piece of `piece` bytes (at least its
+ * characters), are worth copying: only when the views among them (values
+ * of SLICE_MIN_LENGTH characters or more) cover less than half of it. A
+ * copy costs time in proportion to the values' length, and skipping it
+ * wastes the part of the piece they don't cover. So when the copy is
+ * skipped, the text kept alive is at most twice the views' length. A value
+ * that ends where its piece ends is completed only in the next piece, and
+ * keeps the earlier piece alive: with pieces of one size (as the zip
+ * reader gives them), the bound is then 4 times. Short values in
+ * markup-heavy pieces, which pin many times their own size, are still
+ * copied, and parts made mostly of long text skip the copy.
+ */
+export const worthCopying = (values: ReadonlyArray<string>, piece: number): boolean => {
+  let views = 0
+  // progress: k up to values.length
+  for (let k = 0; k < values.length; k++) {
+    const length = values[k]!.length
+    if (length >= SLICE_MIN_LENGTH) views += length
+  }
+  return views > 0 && views * 2 < piece
+}
