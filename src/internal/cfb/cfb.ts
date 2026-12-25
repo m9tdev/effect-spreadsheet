@@ -278,16 +278,21 @@ const bytesOf = ({ medium, sectors, size }: Extent): Result.Result<Uint8Array, M
   }
   const out = new Uint8Array(size)
   let filled = 0
-  // progress: one sector per iteration
-  for (const sector of sectors) {
-    if (filled >= size) break
-    const from = first + sector * unit
+  // one set() per run of consecutive sectors, not per sector: writers break
+  // a big stream's chain only where a FAT sector or another stream sits
+  // progress: k moves past at least one sector per iteration (end > k)
+  for (let k = 0; k < sectors.length && filled < size;) {
+    let end = k + 1
+    // progress: end up to sectors.length
+    while (end < sectors.length && sectors[end] === sectors[end - 1]! + 1) end++
+    const from = first + sectors[k]! * unit
     // a partial last sector holds what the data has
-    const chunk = data.subarray(from, from + unit)
-    const take = Math.min(unit, size - filled)
+    const take = Math.min((end - k) * unit, size - filled)
+    const chunk = data.subarray(from, from + take)
     if (chunk.length < take) return fail("stream runs past the end of the file")
-    out.set(chunk.subarray(0, take), filled)
+    out.set(chunk, filled)
     filled += take
+    k = end
   }
   if (filled < size) return fail("stream chain is shorter than its size")
   return Result.succeed(out)
