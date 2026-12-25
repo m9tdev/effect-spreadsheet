@@ -46,7 +46,7 @@ import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { Row } from "../../Workbook.ts"
 import { decoded, step } from "../decode.ts"
 import { type CellStyles, numberCell, type NumberFormat, withNumFmt } from "../numFmt.ts"
-import { ownedCopies, SLICE_MIN_LENGTH } from "../owned.ts"
+import { ownedCopies, SLICE_MIN_LENGTH, worthCopying } from "../owned.ts"
 import { parseCellRef } from "../refs.ts"
 import { RowBuilder } from "../sheet/rows.ts"
 import { xmlDecoder } from "../xml/parse.ts"
@@ -106,19 +106,22 @@ export class SheetRows implements XmlHandler {
   private sliced: Array<{ value: string }> = []
 
   /**
-   * The completed rows not yet taken. First the values of the cells built
-   * since the last call are replaced by copies, so rows an app keeps don't
-   * keep the part's decoded text alive. Those cells are not handed out yet:
-   * each is in a row taken now or in the open row.
+   * The completed rows not yet taken, after a piece of `piece` bytes (by
+   * default, a length that always copies). First the values of the cells
+   * built since the last call are replaced by copies when they cover less
+   * than half of the piece (see owned.ts), so rows an app keeps don't keep
+   * the part's decoded text alive. Those cells are not handed out yet: each
+   * is in a row taken now or in the open row.
    */
-  take(): ReadonlyArray<Row> {
+  take(piece = Infinity): ReadonlyArray<Row> {
     const cells = this.sliced
-    if (cells.length > 0) {
-      const copies = ownedCopies(cells.map((cell) => cell.value))
+    const values = cells.map((cell) => cell.value)
+    if (worthCopying(values, piece)) {
+      const copies = ownedCopies(values)
       // progress: k up to cells.length
       for (let k = 0; k < cells.length; k++) cells[k]!.value = copies[k]!
-      this.sliced = []
     }
+    this.sliced = []
     return this.rows.take()
   }
 
@@ -325,7 +328,7 @@ export const sheetRows = (
     return {
       feed: (piece) => {
         const error = xml.feed(piece).error
-        return step(rows.take(), error)
+        return step(rows.take(piece.length), error)
       },
       end: () => {
         const error = xml.end().error
