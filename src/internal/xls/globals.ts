@@ -119,30 +119,38 @@ const SPAN_WIDE = 0x10000
 const SPAN_DIRECT = 0x20000
 
 /**
- * Where each string the globals walk checked is, for its decode, one entry
- * per string (as many as there are strings in the SST's data, within
- * maxSharedStrings): a string whose characters are one run of bytes in
- * one segment has that run's offset in the stream, its count and width;
- * one over a CONTINUE has the offset of its header in the SST's data (as
+ * Where the strings with characters the globals walk checked are, for
+ * their decode: one entry each (at most maxSharedStrings), with its index
+ * among all the SST's strings; the empty ones between them have no entry,
+ * their text is "". A string whose characters are one run of bytes in one
+ * segment has that run's offset in the stream, its count and width; one
+ * over a CONTINUE has the offset of its header in the SST's data (as
  * `RecordCursor.consumed` counts it), to be read again from there.
  */
 export class StringSpans {
+  /** Each entry's string (its index in the SST), place and `SPAN_` info. */
+  index = new Uint32Array(64)
   pos = new Uint32Array(64)
   info = new Uint32Array(64)
   length = 0
 
-  push(pos: number, info: number): void {
+  push(index: number, pos: number, info: number): void {
     if (this.length === this.pos.length) {
-      const pos_ = new Uint32Array(this.length * 2)
-      pos_.set(this.pos)
-      this.pos = pos_
-      const info_ = new Uint32Array(this.length * 2)
-      info_.set(this.info)
-      this.info = info_
+      this.index = grown(this.index)
+      this.pos = grown(this.pos)
+      this.info = grown(this.info)
     }
+    this.index[this.length] = index
     this.pos[this.length] = pos
     this.info[this.length++] = info
   }
+}
+
+/** `array` copied into one twice its size. */
+const grown = (array: Uint32Array<ArrayBuffer>): Uint32Array<ArrayBuffer> => {
+  const out = new Uint32Array(array.length * 2)
+  out.set(array)
+  return out
 }
 
 /**
@@ -638,8 +646,8 @@ class GlobalsWalk {
  * Reads up to `count` XLUnicodeRichExtendedStrings (an SST's, a SUPBOOK's
  * sheet names), one step each: fewer when the data ends first. Into a
  * list, each string is decoded; into `StringSpans`, the strings are checked
- * and passed over (`readRichString` with `decode` false), and where each
- * one is noted. How many were read, or the first one over maxStringLength.
+ * and passed over (`readRichString` with `decode` false), an empty one
+ * kept as its text and where each other one is noted. How many were read, or the first one over maxStringLength.
  *
  * Both ways take the same steps over the same bytes: `decode` only says
  * whether the characters are turned into text, never where a read ends or
@@ -665,8 +673,11 @@ function* richStrings(
     if (string._tag === "TooLong") return tooLong(limits, string.count)
     if (string._tag === "Truncated") break
     if (spans === undefined) (into as Array<string>).push(string.value)
-    else if (run.at >= 0) spans.push(run.at, run.count | (run.wide ? SPAN_WIDE : 0) | SPAN_DIRECT)
-    else spans.push(at, 0)
+    else if (run.count > 0) {
+      // an empty one's text is "", whatever its segments: nothing to note
+      if (run.at >= 0) spans.push(read, run.at, run.count | (run.wide ? SPAN_WIDE : 0) | SPAN_DIRECT)
+      else spans.push(read, at, 0)
+    }
     read++
     if (turn.spend(UNIT + segments.consumed() - at)) yield
   }
@@ -738,11 +749,13 @@ function* decodeWalk(stream: Uint8Array, place: SstPlace, limits: Limits, turn: 
 }
 
 /**
- * Decodes the strings the globals walk checked, from where it noted them
- * (`StringSpans`). A string whose characters are one run of bytes is that
- * run decoded, as `RecordCursor.chars` decodes a run in one segment; one
- * over a CONTINUE is read again from its header by `readRichString`, as
- * the check read it. Each costs on the turn what it cost the check, about.
+ * Decodes the strings the globals walk checked into `strings`, in order,
+ * from where it noted them (`StringSpans`): the empty ones between and
+ * after the noted ones are "". A string whose characters are one run of
+ * bytes is that run decoded, as `RecordCursor.chars` decodes a run in one
+ * segment; one over a CONTINUE is read again from its header by
+ * `readRichString`, as the check read it. Each costs on the turn what it
+ * cost the check, about; empty strings `EMPTY_PER_STEP` to a step.
  */
 function* decodeInto(stream: Uint8Array, place: SstPlace, limits: Limits, turn: Turn, strings: Array<string>): Steps<void> {
   const { spans } = place
@@ -750,20 +763,17 @@ function* decodeInto(stream: Uint8Array, place: SstPlace, limits: Limits, turn: 
   const segments = new RecordCursor(stream, place.record, place.end)
   // progress: k up to spans.length (at most maxSharedStrings); the cursor only moves forward
   for (let k = 0; k < spans.length; k++) {
+    // the empty strings before this one, if any (most strings have none)
+    const index = spans.index[k]!
+    if (strings.length < index) yield* emptyUpTo(strings, index, turn)
     const pos = spans.pos[k]!
     const info = spans.info[k]!
     let cost: number
     if ((info & SPAN_DIRECT) !== 0) {
-      const count = info & 0xFFFF
-      if (count === 0) {
-        strings.push("")
-        cost = 0
-      } else {
-        const wide = (info & SPAN_WIDE) !== 0
-        const run = stream.subarray(pos, pos + count * (wide ? 2 : 1))
-        strings.push(wide ? utf16.decode(run) : compressed(run))
-        cost = run.length
-      }
+      const wide = (info & SPAN_WIDE) !== 0
+      const run = stream.subarray(pos, pos + (info & 0xFFFF) * (wide ? 2 : 1))
+      strings.push(wide ? utf16.decode(run) : compressed(run))
+      cost = run.length
     } else {
       segments.skip(pos - segments.consumed())
       const read = readRichString(segments, limits.maxStringLength)
@@ -773,14 +783,29 @@ function* decodeInto(stream: Uint8Array, place: SstPlace, limits: Limits, turn: 
     }
     if (turn.spend(UNIT + cost)) yield
   }
+  yield* emptyUpTo(strings, place.count, turn)
+}
+
+/** Empty strings a step of the decode holds: each is one store of "". */
+const EMPTY_PER_STEP = 64
+
+/** Adds empty strings to `strings` up to `length` of them, `EMPTY_PER_STEP` a step. */
+function* emptyUpTo(strings: Array<string>, length: number, turn: Turn): Steps<void> {
+  // progress: strings grows by at least one per pass, up to length
+  while (strings.length < length) {
+    const end = Math.min(length, strings.length + EMPTY_PER_STEP)
+    // progress: strings grows by one per iteration, up to end
+    while (strings.length < end) strings.push("")
+    if (turn.spend(UNIT)) yield
+  }
 }
 
 const NO_STRINGS: ReadonlyArray<string> = []
 
 /**
  * The shared strings of a workbook, decoded when first run and then kept:
- * an effect that makes that effect, once per workbook. An SST whose decode
- * fits in one turn (its cost, as `richStrings` counts it, within
+ * an effect that makes that effect, once per workbook. An SST whose
+ * decode fits in one turn (its cost, as `richStrings` counts it, within
  * `BATCH_BYTES`) is decoded at once, in one batch, with no fiber of its
  * own: most workbooks have a small one. A larger one is decoded by
  * `decodeSst` through `Effect.cached`, so concurrent first reads share one
@@ -793,7 +818,7 @@ export const sharedStrings = (
   limits: Limits
 ): Effect.Effect<Effect.Effect<ReadonlyArray<string>>> => {
   if (place === undefined) return Effect.succeed(Effect.succeed(NO_STRINGS))
-  if (place.count * UNIT + place.end - place.record.offset > BATCH_BYTES) return Effect.cached(decodeSst(stream, place, limits))
+  if (place.spans.length * UNIT + place.end - place.record.offset > BATCH_BYTES) return Effect.cached(decodeSst(stream, place, limits))
   let decoded: ReadonlyArray<string> | undefined
   return Effect.succeed(Effect.flatMap(WorkMeter, (meter) =>
     Effect.sync(() => {

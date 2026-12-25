@@ -41,7 +41,7 @@ const walk = (dir: string, out: Array<string>): Array<string> => {
 
 const limits = SpreadsheetLimits.defaults
 const quiet = { add: () => {}, turn: () => {} }
-const counts = { files: 0, xls: 0, biff5: 0, noSst: 0, openFailed: 0, compared: 0, strings: 0, runs: 0, continued: 0, different: 0 }
+const counts = { files: 0, xls: 0, biff5: 0, noSst: 0, openFailed: 0, compared: 0, strings: 0, empty: 0, runs: 0, continued: 0, different: 0 }
 const files = dirs.flatMap((dir) => walk(dir, [])).sort()
 // progress: one file per iteration
 for (const path of files) {
@@ -64,6 +64,7 @@ for (const path of files) {
   }
   counts.compared++
   counts.strings += compared.walked.length
+  counts.empty += compared.empty
   counts.runs += compared.runs
   counts.continued += compared.continued
   const same = compared.decoded.length === compared.walked.length && compared.decoded.every((s, k) => s === compared.walked[k])

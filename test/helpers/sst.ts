@@ -1,12 +1,12 @@
 /**
  * The shared strings of an XLS workbook stream read two ways, to compare
- * them: as the reader decodes them (`readGlobals`, then `decodeSst` from the
- * places the open noted), and by one walk that decodes every string with
+ * them: as the reader decodes them (`readGlobals`, then `sharedStrings`
+ * from what the open kept and noted), and by one walk that decodes every string with
  * `readRichString` as it reads it, as the reader did before it noted places.
  */
 import { Effect, Result } from "effect"
 import { readRichString, RecordCursor } from "../../src/internal/biff/cursor.ts"
-import { decodeSst, readGlobals, type SstPlace } from "../../src/internal/xls/globals.ts"
+import { readGlobals, sharedStrings, type SstPlace } from "../../src/internal/xls/globals.ts"
 import type { Limits } from "../../src/SpreadsheetLimits.ts"
 
 /**
@@ -29,12 +29,12 @@ export const walkedStrings = (stream: Uint8Array, place: SstPlace, limits: Limit
   return out
 }
 
-/** How the noted places split the strings: one run of bytes each (`runs`), or over a CONTINUE (`continued`). */
-export const spanKinds = (place: SstPlace): { readonly runs: number; readonly continued: number } => {
+/** How the open split the strings: empty ones (kept as their text), one run of bytes each (`runs`), or over a CONTINUE (`continued`). */
+export const spanKinds = (place: SstPlace): { readonly empty: number; readonly runs: number; readonly continued: number } => {
   let runs = 0
   // progress: k up to spans.length
   for (let k = 0; k < place.spans.length; k++) if ((place.spans.info[k]! & 0x20000) !== 0) runs++
-  return { runs, continued: place.spans.length - runs }
+  return { empty: place.count - place.spans.length, runs, continued: place.spans.length - runs }
 }
 
 export type Compared =
@@ -44,6 +44,7 @@ export type Compared =
     readonly _tag: "Compared"
     readonly decoded: ReadonlyArray<string>
     readonly walked: ReadonlyArray<string>
+    readonly empty: number
     readonly runs: number
     readonly continued: number
   }
@@ -55,7 +56,8 @@ export const compareSst = async (stream: Uint8Array, limits: Limits): Promise<Co
   if (Result.isFailure(globals)) return { _tag: "OpenFailed", error: globals.failure }
   const place = globals.success.sst
   if (place === undefined) return { _tag: "NoSst" }
-  const decoded = await run(decodeSst(stream, place, limits))
+  // as the reader decodes them: no decode when all are empty, at once when small, else in turns
+  const decoded = await run(Effect.flatten(sharedStrings(stream, place, limits)))
   if (Result.isFailure(decoded)) return { _tag: "OpenFailed", error: decoded.failure }
   return { _tag: "Compared", decoded: decoded.success, walked: walkedStrings(stream, place, limits), ...spanKinds(place) }
 }

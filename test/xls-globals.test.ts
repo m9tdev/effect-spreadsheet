@@ -795,14 +795,46 @@ describe("xls globals: shared strings are checked at open and decoded with the f
     return { ...run, batches: batches.total() }
   }
 
-  it("decoding many empty strings counts each one towards a batch", async () => {
-    const count = 8 * BATCH_RECORDS
-    const empty = X.record(SST, [...X.u32(count), ...X.u32(count), ...Array.from({ length: count }, () => [0, 0, 0]).flat().slice(0, 8000)])
-    const continues = Array.from({ length: Math.ceil((3 * count - 8000) / 8000) }, () => X.record(CONTINUE, new Array(8001).fill(0).slice(0, 7999)))
-    const run = await decodeTurns([empty, ...continues], [X.labelSst(0, 0, 0, count - 1), X.labelSst(1, 0, 0, 0)])
-    expect(run.value).toEqual(["", ""])
-    expect(run.batches).toBeGreaterThanOrEqual(count / BATCH_RECORDS)
-    expect(run.maxPerTurn).toBeLessThanOrEqual(2)
+  it("empty strings are checked at open, a step each, and decoded at 64 to a step, yielding", async () => {
+    // 2^20 empty strings: 3 bytes each (no characters), 2 666 to a CONTINUE, headers crossing them too
+    const count = 4 * 64 * BATCH_RECORDS
+    const data = new Array<number>(3 * count).fill(0)
+    const records = [X.record(SST, [...X.u32(count), ...X.u32(count)])]
+    // progress: at up to data.length, 7 999 bytes a CONTINUE
+    for (let at = 0; at < data.length; at += 7999) records.push(X.record(CONTINUE, data.slice(at, at + 7999)))
+    const stream = X.workbookStream({ globals: records, sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, count - 1), X.labelSst(1, 0, 0, 0)] }] })
+    const opened = await batchesOf(Xls.read(stream))
+    expect(opened.batches).toBeGreaterThanOrEqual(count / BATCH_RECORDS)
+    const batches = counter("batches")
+    const decoded = await countYields(() => Effect.runPromise(metered(batches, rowsOf(opened.value, 0))), batches.total)
+    expect(decoded.value).toEqual(["", ""])
+    // count / 64 steps, BATCH_RECORDS to a batch
+    expect(batches.total()).toBeGreaterThanOrEqual(4)
+    expect(batches.total()).toBeLessThanOrEqual(6)
+    expect(decoded.maxPerTurn).toBeLessThanOrEqual(2)
+    // a reference one past the last empty string still fails
+    const wb = await Effect.runPromise(Xls.read(X.workbookStream({ globals: records, sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, count)] }] })))
+    const exit = await Effect.runPromise(Effect.exit(Stream.runCollect(Workbook.rows(wb, 0))))
+    expect(failureOf(exit)).toMatchObject({ _tag: "MalformedFile", reason: `shared string ${count} doesn't exist` })
+  })
+
+  it("empty strings among others keep their places: around strings over CONTINUEs, at a CONTINUE's start and end", async () => {
+    const ascii = (t: string) => Array.from(t, (c) => c.charCodeAt(0))
+    const empty = [...X.u16(0), 0x00]
+    const strings = 11
+    const records = [
+      // "", "ab", "" (its header ends the SST record)
+      X.record(SST, [...X.u32(strings), ...X.u32(strings), ...empty, ...X.xlString("ab"), ...empty]),
+      // "", then "cdef" going on 16-bit in the next CONTINUE, its header split
+      X.record(CONTINUE, [...empty, ...X.u16(4), 0x00, ...ascii("cd")]),
+      // ..."ef", "", then an empty string whose header goes on in the next CONTINUE
+      X.record(CONTINUE, [0x01, ...X.u16(0x65), ...X.u16(0x66), ...empty, 0x00]),
+      // the rest of that empty string's header, an empty 16-bit one with a run, "g", ""
+      X.record(CONTINUE, [0x00, 0x00, ...X.u16(0), 0x09, ...X.u16(1), 1, 2, 3, 4, ...X.xlString("g"), ...empty]),
+      X.record(CONTINUE, [...empty])
+    ]
+    const wb = await read({ globals: records, sheets: [{ name: "S", records: Array.from({ length: strings }, (_, k) => X.labelSst(0, k, 0, k)) }] })
+    expect(await texts(wb)).toEqual(["", "ab", "", "", "cdef", "", "", "", "g", "", ""])
   })
 
   it("decoding long strings over CONTINUEs counts their bytes towards a batch", async () => {

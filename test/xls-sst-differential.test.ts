@@ -1,8 +1,8 @@
 /**
  * The shared strings of random SSTs, decoded from the places the open noted
  * and by one walk that decodes each string as it reads it
- * (test/helpers/sst.ts), must be the same strings. The SSTs mix 8-bit and
- * 16-bit strings, rich-text runs and phonetic blocks, surrogate pairs and
+ * (test/helpers/sst.ts), must be the same strings. The SSTs mix empty,
+ * 8-bit and 16-bit strings (some all empty), rich-text runs and phonetic blocks, surrogate pairs and
  * lone surrogates, and are split into CONTINUE records at random places:
  * in a header, between two characters (a new option byte, maybe of the
  * other width), in the middle of a 16-bit character, in the runs or
@@ -42,7 +42,11 @@ const unit = fc.oneof(
 )
 
 const entry: fc.Arbitrary<Entry> = fc.record({
-  units: fc.array(unit, { maxLength: 10 }).map((us) => us.flat()),
+  // empty strings often, among the others
+  units: fc.oneof(
+    { arbitrary: fc.constant([]), weight: 2 },
+    { arbitrary: fc.array(unit, { minLength: 1, maxLength: 10 }).map((us) => us.flat()), weight: 3 }
+  ),
   wide: fc.boolean(),
   runs: fc.option(fc.integer({ min: 0, max: 3 }), { nil: undefined }),
   ext: fc.option(fc.array(fc.integer({ min: 0, max: 255 }), { maxLength: 6 }), { nil: undefined })
@@ -57,7 +61,11 @@ interface SstCase {
 }
 
 const sstCase: fc.Arbitrary<SstCase> = fc.record({
-  entries: fc.array(entry, { maxLength: 12 }),
+  // now and then all empty: nothing for the decode to do
+  entries: fc.oneof(
+    { arbitrary: fc.array(entry, { maxLength: 12 }), weight: 9 },
+    { arbitrary: fc.array(entry.map((e) => ({ ...e, units: [] })), { minLength: 1, maxLength: 12 }), weight: 1 }
+  ),
   /** Places to split at, in steps (see `build`): past the end, none. */
   cuts: fc.array(fc.nat(160), { maxLength: 12 }),
   /** The width each option byte after a split gives the rest of a string's characters, when it may be 8-bit. */
@@ -139,8 +147,10 @@ describe("xls shared strings: decoded from the noted places, as one decoding wal
   it("random SSTs split into CONTINUEs anywhere give the same strings both ways", async () => {
     let compared = 0
     let whole = 0
+    let empty = 0
     let runs = 0
     let continued = 0
+    let allEmpty = 0
     await fc.assert(
       fc.asyncProperty(sstCase, async (c) => {
         const built = build(c)
@@ -149,6 +159,8 @@ describe("xls shared strings: decoded from the noted places, as one decoding wal
         // a cut header fails the open (both ways it did before)
         if (result._tag !== "Compared") return
         compared++
+        empty += result.empty
+        if (result.empty > 0 && result.runs + result.continued === 0) allEmpty++
         runs += result.runs
         continued += result.continued
         expect(result.decoded).toEqual(result.walked)
@@ -163,8 +175,10 @@ describe("xls shared strings: decoded from the noted places, as one decoding wal
     // most cases are read, many whole, and both ways of decoding are taken often
     expect(compared).toBeGreaterThan(2000)
     expect(whole).toBeGreaterThan(500)
-    expect(runs).toBeGreaterThan(5000)
-    expect(continued).toBeGreaterThan(500)
+    expect(runs).toBeGreaterThan(3000)
+    expect(continued).toBeGreaterThan(300)
+    expect(empty).toBeGreaterThan(3000)
+    expect(allEmpty).toBeGreaterThan(100)
   })
 
   it("the rows show the same strings", async () => {
