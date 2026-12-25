@@ -46,6 +46,7 @@ import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { Row } from "../../Workbook.ts"
 import { decoded, step } from "../decode.ts"
 import { type CellStyles, numberCell, type NumberFormat, withNumFmt } from "../numFmt.ts"
+import { ownedCopies, SLICE_MIN_LENGTH } from "../owned.ts"
 import { parseCellRef } from "../refs.ts"
 import { RowBuilder } from "../sheet/rows.ts"
 import { xmlDecoder } from "../xml/parse.ts"
@@ -97,8 +98,27 @@ export class SheetRows implements XmlHandler {
    */
   readonly rows: RowBuilder<At>
 
-  /** The completed rows not yet taken. */
+  /**
+   * The text cells built since the last `take` whose value is a slice of the
+   * part's text (not a shared string, which is a copy already), long enough
+   * to keep its piece alive (see owned.ts).
+   */
+  private sliced: Array<{ value: string }> = []
+
+  /**
+   * The completed rows not yet taken. First the values of the cells built
+   * since the last call are replaced by copies, so rows an app keeps don't
+   * keep the part's decoded text alive. Those cells are not handed out yet:
+   * each is in a row taken now or in the open row.
+   */
   take(): ReadonlyArray<Row> {
+    const cells = this.sliced
+    if (cells.length > 0) {
+      const copies = ownedCopies(cells.map((cell) => cell.value))
+      // progress: k up to cells.length
+      for (let k = 0; k < cells.length; k++) cells[k]!.value = copies[k]!
+      this.sliced = []
+    }
     return this.rows.take()
   }
 
@@ -231,7 +251,7 @@ export class SheetRows implements XmlHandler {
     // the type decides where the value is: <is> for an inline string (else
     // its <v>), <v> for every other type; a cell without `t` or `<v>` takes <is>
     if (pending.inlineValue !== undefined && (pending.type === "inlineStr" || (pending.type === undefined && pending.value === undefined))) {
-      return Cell.text(column, pending.inlineValue, meta)
+      return this.slicedText(Cell.text(column, pending.inlineValue, meta))
     }
     if (pending.value === undefined) return Cell.empty(column, meta)
     const raw = pending.value
@@ -249,7 +269,7 @@ export class SheetRows implements XmlHandler {
       case "inlineStr":
       case "str":
         // text in <v> (str, or inlineStr written that way)
-        return Cell.text(column, Attr.unescapeXstring(raw), meta)
+        return this.slicedText(Cell.text(column, Attr.unescapeXstring(raw), meta))
       case "b": {
         const v = raw.trim()
         if (v === "1" || v === "true") return Cell.boolean(column, true, meta)
@@ -278,6 +298,12 @@ export class SheetRows implements XmlHandler {
       default:
         return malformed(`unknown cell type ${JSON.stringify(pending.type.slice(0, 20))}`, part)
     }
+  }
+
+  /** `cell`, noted for a copy of its value at the next `take` when that may keep its piece alive. */
+  private slicedText(cell: Cell.TextCell): Cell.TextCell {
+    if (cell.value.length >= SLICE_MIN_LENGTH) this.sliced.push(cell as { value: string })
+    return cell
   }
 
   private format(pending: PendingCell): NumberFormat | undefined {
