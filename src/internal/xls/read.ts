@@ -11,7 +11,7 @@ import { type Accepted, stored, type ValidLimits } from "../input.ts"
 import { WorkMeter } from "../meter.ts"
 import { probeXls, unreadableError, workbookStream, type XlsProbe } from "../probe.ts"
 import { fromSources, type SheetSource } from "../workbook.ts"
-import { readGlobals, type SheetEntry, sheetPart } from "./globals.ts"
+import { readGlobals, sharedStrings, type SheetEntry, sheetPart } from "./globals.ts"
 import { type SheetContext, sheetDetails, sheetRows } from "./sheet.ts"
 
 /**
@@ -25,6 +25,11 @@ export const readProbed = (probe: XlsProbe, limits: ValidLimits): Effect.Effect<
     if (probe._tag !== "Biff") return yield* Effect.fail(unreadableError(probe))
     const stream = yield* Effect.fromResult(workbookStream(probe))
     const globals = yield* readGlobals(stream, limits)
+    // The shared strings were checked at open (every error an SST gives is
+    // there); they are decoded on the first rows read of a sheet with
+    // LABELSST cells, with the open's limits, and kept for the workbook's
+    // life. Decoding them can't fail.
+    const strings = yield* sharedStrings(stream, globals.sst, limits)
 
     const context = (entry: SheetEntry, end: number, effective: Limits): SheetContext => ({
       stream,
@@ -32,6 +37,7 @@ export const readProbed = (probe: XlsProbe, limits: ValidLimits): Effect.Effect<
       end,
       part: sheetPart(entry.name),
       globals,
+      strings,
       limits: effective
     })
     const source = (entry: SheetEntry): SheetSource => {

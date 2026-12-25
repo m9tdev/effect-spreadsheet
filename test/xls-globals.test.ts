@@ -1,10 +1,10 @@
 /** XLS workbook globals: defined-name text (SUPBOOK/EXTERNSHEET), BOF versions, sheet visibility, SST, text decoding, containers. */
 import { readFileSync } from "node:fs"
-import { Effect, Exit, Fiber, Stream } from "effect"
+import { Deferred, Effect, Exit, Fiber, Stream } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Cell from "../src/Cell.ts"
 import { readString, type Text, textDecoder } from "../src/internal/xls/fields.ts"
-import { BATCH_BYTES, readGlobals } from "../src/internal/xls/globals.ts"
+import { BATCH_BYTES, decodeSst, readGlobals } from "../src/internal/xls/globals.ts"
 import { BATCH_RECORDS } from "../src/internal/xls/sheet.ts"
 import * as Spreadsheet from "../src/Spreadsheet.ts"
 import type { LimitOverrides } from "../src/SpreadsheetLimits.ts"
@@ -661,8 +661,187 @@ describe("xls globals: long work yields", () => {
 describe("xls globals: shared strings", () => {
   it("of two SST records, the last one wins (the first one's strings are dropped)", async () => {
     const stream = X.workbookStream({ globals: [X.sst(["a", "b"]), X.sst(["c"])], sheets: [{ name: "S", records: [] }] })
-    const globals = await Effect.runPromise(readGlobals(stream, SpreadsheetLimits.defaults))
-    expect(globals.strings).toEqual(["c"])
+    const limits = SpreadsheetLimits.defaults
+    const globals = await Effect.runPromise(readGlobals(stream, limits))
+    expect(globals.sst?.count).toBe(1)
+    expect(await Effect.runPromise(decodeSst(stream, globals.sst!, limits))).toEqual(["c"])
+  })
+})
+
+describe("xls globals: shared strings are checked at open and decoded with the first rows", () => {
+  const SST = 0x00FC
+  /** An SST of `strings`, 1 000 strings per CONTINUE. */
+  const sstOf = (strings: ReadonlyArray<string>) => [
+    X.record(SST, [...X.u32(strings.length), ...X.u32(strings.length)]),
+    ...Array.from({ length: Math.ceil(strings.length / 1000) }, (_, c) => X.record(CONTINUE, strings.slice(1000 * c, 1000 * c + 1000).flatMap(X.xlString)))
+  ]
+  const list = Array.from({ length: 24_000 }, (_, k) => `s${String(k).padStart(5, "0")}`)
+  /** Sheets: A refers to the first string, B to the last, C has no shared-string cell. */
+  const bytes = X.workbookStream({
+    globals: sstOf(list),
+    sheets: [
+      { name: "A", records: [X.labelSst(0, 0, 0, 0)] },
+      { name: "B", records: [X.labelSst(0, 0, 0, list.length - 1)] },
+      { name: "C", records: [X.number(0, 0, 0, 7)] }
+    ]
+  })
+  const rowsOf = (wb: Workbook.Workbook, sheet: number) =>
+    Effect.map(Stream.runCollect(Workbook.rows(wb, sheet)), (rows) => Array.from(rows).flatMap((r) => r.cells.map((c) => Cell.value(c))))
+  /** Runs `effect` and the globals batches it took. */
+  const batchesOf = async <A>(effect: Effect.Effect<A, unknown>) => {
+    const batches = counter("batches")
+    const value = await Effect.runPromise(metered(batches, effect))
+    return { value, batches: batches.total() }
+  }
+
+  it("a string over maxStringLength at the end of a large SST fails the open, not the first rows", async () => {
+    const long = [...list.slice(0, 2999), "x".repeat(20)]
+    const book = { globals: sstOf(long), sheets: [{ name: "S", records: [X.number(0, 0, 0, 1)] }] }
+    expect(failureOf(await run(X.xls(book), { maxStringLength: 19 }))).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength", max: 19, actual: 20 })
+    expect(await texts(await read(book, { maxStringLength: 20 }))).toEqual([1])
+  })
+
+  it("an SST cut in the middle of a 16-bit character keeps the strings before it, and no string after it", async () => {
+    // "two" then a 16-bit string of 2 characters whose first one ends the SST record half-way;
+    // the CONTINUE after it holds a whole string that is never read
+    const sst = X.record(SST, [...X.u32(4), ...X.u32(4), ...X.xlString("one"), ...X.xlString("two"), ...X.u16(2), 0x01, 0x41])
+    const after = X.record(CONTINUE, [0x01, 0x00, 0x42, 0x00, ...X.xlString("four")])
+    const cells = (index: number) => [{ name: "S", records: [X.labelSst(0, 0, 0, 0), X.labelSst(0, 1, 0, index)] }]
+    expect(await texts(await read({ globals: [sst, after], sheets: cells(1) }))).toEqual(["one", "two"])
+    const wb = await read({ globals: [sst, after], sheets: cells(2) })
+    const exit = await Effect.runPromise(Effect.exit(Stream.runCollect(Workbook.rows(wb, 0))))
+    expect(failureOf(exit)).toMatchObject({ _tag: "MalformedFile", reason: "shared string 2 doesn't exist" })
+  })
+
+  it("are decoded once: on the first rows read of a sheet with shared-string cells, not by details or other sheets", async () => {
+    const opened = await batchesOf(Xls.read(bytes))
+    const wb = opened.value
+    // the open walks the whole SST
+    expect(opened.batches).toBeGreaterThanOrEqual(list.length / BATCH_RECORDS)
+    expect((await batchesOf(Effect.all([0, 1, 2].map((k) => Workbook.sheetDetails(wb, k))))).batches).toBe(0)
+    expect(await batchesOf(rowsOf(wb, 2))).toEqual({ value: [7], batches: 0 })
+    const first = await batchesOf(rowsOf(wb, 0))
+    expect(first.value).toEqual(["s00000"])
+    expect(first.batches).toBeGreaterThanOrEqual(list.length / BATCH_RECORDS)
+    expect(await batchesOf(rowsOf(wb, 1))).toEqual({ value: ["s23999"], batches: 0 })
+    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["s00000"], batches: 0 })
+  })
+
+  it("decode only the strings the open checked: an SST holding far more than it declares decodes the declared ones", async () => {
+    // the SST's head says 1 string; its CONTINUEs hold all of `list`
+    const continues = sstOf(list).slice(1)
+    const one = X.record(SST, [...X.u32(1), ...X.u32(1)])
+    const wb = await read({ globals: [one, ...continues], sheets: [{ name: "S", records: [X.labelSst(0, 0, 0, 0)] }] })
+    // one batch: the decode's first, which holds the one string
+    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["s00000"], batches: 1 })
+  })
+
+  it("decodes strings in one run and strings over CONTINUEs alike: width switches, runs, phonetic data, empty ones", async () => {
+    const ascii = (t: string) => Array.from(t, (c) => c.charCodeAt(0))
+    const globals = [
+      // "ab", then "cdef" whose last 2 characters go on, 16-bit, in the CONTINUE
+      X.record(SST, [...X.u32(8), ...X.u32(8), ...X.xlString("ab"), ...X.u16(4), 0x00, ...ascii("cd")]),
+      X.record(CONTINUE, [
+        0x01, ...X.u16(0x65), ...X.u16(0x66),
+        ...X.xlString("\u00E9\u20AC"), // 16-bit
+        ...X.u16(2), 0x08, ...X.u16(1), ...ascii("gh"), 0, 0, 0, 0, // one rich-text run
+        ...X.u16(1), 0x04, ...X.u32(3), ...ascii("i"), 7, 7, 7, // 3 bytes of phonetic data
+        ...X.u16(0), 0x00 // empty
+      ]),
+      // a string whose header starts a CONTINUE, then one whose header ends it
+      X.record(CONTINUE, [...X.xlString("jk"), ...X.u16(2), 0x00]),
+      X.record(CONTINUE, [0x00, ...ascii("lm")])
+    ]
+    const wb = await read({ globals, sheets: [{ name: "S", records: Array.from({ length: 8 }, (_, k) => X.labelSst(0, k, 0, k)) }] })
+    expect(await texts(wb)).toEqual(["ab", "cdef", "\u00E9\u20AC", "gh", "i", "", "jk", "lm"])
+  })
+
+  it("a shared-string index one past the last string fails where the index pass reads it: rows after it in the stream don't go out", async () => {
+    // row 1's cell comes first in the stream, and refers to string 2 of 2
+    const wb = await read({ globals: [X.sst(["a", "b"])], sheets: [{ name: "S", records: [X.labelSst(1, 0, 0, 2), X.labelSst(0, 0, 0, 1)] }] })
+    const rows: Array<number> = []
+    const exit = await Effect.runPromise(Effect.exit(Stream.runForEach(Workbook.rows(wb, 0), (row) => Effect.sync(() => void rows.push(row.index)))))
+    expect(failureOf(exit)).toMatchObject({ _tag: "MalformedFile", reason: "shared string 2 doesn't exist" })
+    expect(rows).toEqual([])
+  })
+
+  it("a small SST too is decoded once, on the first rows read of a sheet with shared-string cells", async () => {
+    const small = X.workbookStream({
+      globals: [X.sst(["a", "b", "c"])],
+      sheets: [{ name: "A", records: [X.labelSst(0, 0, 0, 0)] }, { name: "B", records: [X.labelSst(0, 0, 0, 2)] }, { name: "C", records: [X.number(0, 0, 0, 7)] }]
+    })
+    const wb = (await batchesOf(Xls.read(small))).value
+    expect((await batchesOf(Effect.all([0, 1, 2].map((k) => Workbook.sheetDetails(wb, k))))).batches).toBe(0)
+    expect(await batchesOf(rowsOf(wb, 2))).toEqual({ value: [7], batches: 0 })
+    expect(await batchesOf(rowsOf(wb, 1))).toEqual({ value: ["c"], batches: 1 })
+    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["a"], batches: 0 })
+    expect(await batchesOf(rowsOf(wb, 1))).toEqual({ value: ["c"], batches: 0 })
+  })
+
+  it("the decode yields to the event loop as the open's walk does", async () => {
+    const wb = await Effect.runPromise(Xls.read(bytes))
+    const batches = counter("batches")
+    const decoded = await countYields(() => Effect.runPromise(metered(batches, rowsOf(wb, 1))), batches.total)
+    expect(decoded.value).toEqual(["s23999"])
+    expect(decoded.yields).toBeGreaterThanOrEqual(list.length / BATCH_RECORDS / 2)
+    expect(decoded.maxPerTurn).toBeLessThanOrEqual(2)
+  })
+
+  /** The globals batches of the first rows read of sheet 0, and the most of them between two event-loop turns. */
+  const decodeTurns = async (globals: ReadonlyArray<Uint8Array>, records: ReadonlyArray<Uint8Array>) => {
+    const wb = await Effect.runPromise(Xls.read(X.workbookStream({ globals, sheets: [{ name: "S", records }] })))
+    const batches = counter("batches")
+    const run = await countYields(() => Effect.runPromise(metered(batches, rowsOf(wb, 0))), batches.total)
+    return { ...run, batches: batches.total() }
+  }
+
+  it("decoding many empty strings counts each one towards a batch", async () => {
+    const count = 8 * BATCH_RECORDS
+    const empty = X.record(SST, [...X.u32(count), ...X.u32(count), ...Array.from({ length: count }, () => [0, 0, 0]).flat().slice(0, 8000)])
+    const continues = Array.from({ length: Math.ceil((3 * count - 8000) / 8000) }, () => X.record(CONTINUE, new Array(8001).fill(0).slice(0, 7999)))
+    const run = await decodeTurns([empty, ...continues], [X.labelSst(0, 0, 0, count - 1), X.labelSst(1, 0, 0, 0)])
+    expect(run.value).toEqual(["", ""])
+    expect(run.batches).toBeGreaterThanOrEqual(count / BATCH_RECORDS)
+    expect(run.maxPerTurn).toBeLessThanOrEqual(2)
+  })
+
+  it("decoding long strings over CONTINUEs counts their bytes towards a batch", async () => {
+    // 8 000-character strings, each begun in one CONTINUE and ended in the next: none is one run
+    const count = Math.ceil((4 * BATCH_BYTES) / 8000)
+    const text = (k: number) => String(k).padStart(8000, "x")
+    const records = [X.record(SST, [...X.u32(count), ...X.u32(count), ...X.u16(8000), 0, ...Array.from(text(0).slice(0, 4000), (c) => c.charCodeAt(0))])]
+    // progress: k up to count
+    for (let k = 0; k < count; k++) {
+      const rest = Array.from(text(k).slice(4000), (c) => c.charCodeAt(0))
+      const next = k + 1 < count ? [...X.u16(8000), 0, ...Array.from(text(k + 1).slice(0, 4000), (c) => c.charCodeAt(0))] : []
+      records.push(X.record(CONTINUE, [0, ...rest]), ...(next.length > 0 ? [X.record(CONTINUE, next)] : []))
+    }
+    const run = await decodeTurns(records, [X.labelSst(0, 0, 0, count - 1)])
+    expect(run.value).toEqual([text(count - 1)])
+    expect(run.batches).toBeGreaterThanOrEqual(4)
+    expect(run.maxPerTurn).toBeLessThanOrEqual(2)
+  })
+
+  it("a rows read interrupted while it decodes them leaves the next read whole", async () => {
+    const full = (await batchesOf(Effect.flatMap(Xls.read(bytes), (wb) => rowsOf(wb, 1)))).batches
+    const wb = await Effect.runPromise(Xls.read(bytes))
+    const done = await Effect.runPromise(Effect.gen(function*() {
+      const midway = Deferred.makeUnsafe<void>()
+      const batches = counter("batches")
+      // the first yield after the decode started
+      const meter = { ...batches, turn: () => {
+        batches.turn()
+        if (batches.total() > 0) Deferred.doneUnsafe(midway, Effect.void)
+      } }
+      const fiber = yield* Effect.forkChild(metered(meter, rowsOf(wb, 1)))
+      yield* Deferred.await(midway)
+      yield* Fiber.interrupt(fiber)
+      return batches.total()
+    }))
+    expect(done).toBeGreaterThan(0)
+    expect(done).toBeLessThan(full)
+    expect(await batchesOf(rowsOf(wb, 1))).toMatchObject({ value: ["s23999"] })
+    expect(await batchesOf(rowsOf(wb, 0))).toEqual({ value: ["s00000"], batches: 0 })
   })
 })
 
