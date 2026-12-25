@@ -57,27 +57,44 @@ const LOCALE_DATE_IDS = new Set([
  * parts (colors, conditions, locales), it still contains a date/time
  * letter (y, m, d, h, s, AM/PM). An elapsed-time bracket (`[h]`, `[mm]`,
  * `[ss]`) counts as time. `General` and number-only codes don't.
+ *
+ * Letters are compared by character code with `| 0x20`, which folds an
+ * ASCII capital to its small letter. Only that capital and the small
+ * letter itself give a small letter's code, so no other character (and no
+ * NaN past the end) can pass for one.
  */
 export const isDateCode = (code: string): boolean => {
   let i = 0
   const n = code.length
   // progress: every branch moves i forward by at least 1
   while (i < n) {
-    const c = code[i]!
-    if (c === '"') {
+    const c = code.charCodeAt(i)
+    if (c === 0x22) {
+      // "quoted text"
       const close = code.indexOf('"', i + 1)
       i = close < 0 ? n : close + 1
-    } else if (c === "\\" || c === "_" || c === "*") {
+    } else if (c === 0x5C || c === 0x5F || c === 0x2A) {
+      // \x, _x, *x: the next character is literal
       i += 2
-    } else if (c === "[") {
+    } else if (c === 0x5B) {
+      // [h], [mm], [ss]: elapsed time, one letter repeated in any case; any other [..] is not a date
       const close = code.indexOf("]", i + 1)
-      const inside = code.slice(i + 1, close < 0 ? n : close)
-      if (/^(h+|m+|s+)$/i.test(inside)) return true
+      const end = close < 0 ? n : close
+      const letter = code.charCodeAt(i + 1) | 0x20
+      // "[]" and a "[" at the end have no letter: "]" and NaN fold to no small letter
+      if (letter === 0x68 || letter === 0x6D || letter === 0x73) {
+        let k = i + 2
+        // progress: k increases up to end
+        while (k < end && (code.charCodeAt(k) | 0x20) === letter) k++
+        if (k === end) return true
+      }
       i = close < 0 ? n : close + 1
     } else {
-      const lower = c.toLowerCase()
-      if (lower === "y" || lower === "m" || lower === "d" || lower === "h" || lower === "s") return true
-      if ((lower === "a") && /^a(m\/pm|\/p)/i.test(code.slice(i, i + 5))) return true
+      const letter = c | 0x20
+      // y, m, d, h, s; the m of AM/PM counts here too
+      if (letter === 0x79 || letter === 0x6D || letter === 0x64 || letter === 0x68 || letter === 0x73) return true
+      // A/P, in any case
+      if (letter === 0x61 && code.charCodeAt(i + 1) === 0x2F && (code.charCodeAt(i + 2) | 0x20) === 0x70) return true
       // "General" has no date letters; "E+" exponents don't either
       i++
     }
