@@ -46,13 +46,8 @@ export const boundedRows = <E, R>(rows: Stream.Stream<Row, E, R>, maxCells: numb
       /** The upstream chunk being cut, and the index of its first row not handed out. */
       let pending: ReadonlyArray<Row> = []
       let at = 0
-      const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, E> = Effect.gen(function*() {
-        if (at >= pending.length) {
-          pending = yield* upstream
-          at = 0
-        } else {
-          yield* yieldNow
-        }
+      /** The next piece of `pending`, from `at`: as many rows as fit in `maxCells`, at least one. */
+      const cut = (): Arr.NonEmptyReadonlyArray<Row> => {
         const start = at
         let cells = cost(pending[at]!)
         at++
@@ -65,6 +60,16 @@ export const boundedRows = <E, R>(rows: Stream.Stream<Row, E, R>, maxCells: numb
         }
         if (start === 0 && at === pending.length) return pending as Arr.NonEmptyReadonlyArray<Row>
         return pending.slice(start, at) as unknown as Arr.NonEmptyReadonlyArray<Row>
-      })
+      }
+      const next = Effect.sync(cut)
+      const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, E> = Effect.suspend(() =>
+        at < pending.length
+          ? Effect.andThen(yieldNow, next)
+          : Effect.map(upstream, (chunk) => {
+            pending = chunk
+            at = 0
+            return cut()
+          })
+      )
       return pull
     }))
