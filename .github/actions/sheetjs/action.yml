@@ -1,0 +1,20 @@
+name: SheetJS oracle
+description: >-
+  Fetch SheetJS, the test-only oracle, at the commit AGENTS.md names, into
+  $RUNNER_TEMP/sheetjs (cached by commit). The workflow sets SHEETJS_SHA in
+  its env; steps that use SheetJS point SHEETJS_DIR at the same path.
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/sheetjs
+        key: sheetjs-${{ env.SHEETJS_SHA }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        git init sheetjs
+        git -C sheetjs fetch --depth 1 https://git.sheetjs.com/sheetjs/sheetjs.git "$SHEETJS_SHA"
+        git -C sheetjs checkout FETCH_HEAD

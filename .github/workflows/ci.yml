@@ -15,8 +15,11 @@ permissions:
 env:
   SHEETJS_SHA: d2f2e179636be22f3af3c306df7783ea10a2c7e3
 
+# The checks are independent, so each group gets its own runner and they run
+# side by side: the run takes as long as the slowest job, not the sum of all.
 jobs:
-  check-and-test:
+  check:
+    name: Type check, Effect lint, build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -34,33 +37,62 @@ jobs:
       - run: pnpm lint:effect
       # tsconfig.build.json has types: [], so this also catches Node globals in src
       - run: pnpm build
-      # SheetJS, as a test-only oracle, pinned to the commit AGENTS.md names.
-      - id: sheetjs-cache
-        uses: actions/cache@v6
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          path: ${{ runner.temp }}/sheetjs
-          key: sheetjs-${{ env.SHEETJS_SHA }}
-      - if: steps.sheetjs-cache.outputs.cache-hit != 'true'
-        working-directory: ${{ runner.temp }}
-        run: |
-          git init sheetjs
-          git -C sheetjs fetch --depth 1 https://git.sheetjs.com/sheetjs/sheetjs.git "$SHEETJS_SHA"
-          git -C sheetjs checkout FETCH_HEAD
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # SheetJS, as a test-only oracle, pinned to the commit AGENTS.md names.
+      - uses: ./.github/actions/sheetjs
       - run: pnpm test
         env:
           SHEETJS_DIR: ${{ runner.temp }}/sheetjs
           # fail instead of skipping the oracle tests if SheetJS is missing
           REQUIRE_ORACLE: "1"
-      # Test-corpus checks: our committed fixtures, expectations and oracle scripts.
-      # They need SheetJS (above) but not the SheetJS test_files archive or a prior cache:
-      # the oracle results for our fixtures are rebuilt into test/corpus/.cache here.
+
+  # Test-corpus checks: our committed fixtures, expectations and oracle scripts.
+  # They need Node and SheetJS only (no pnpm install), and not the SheetJS
+  # test_files archive or a prior cache: the oracle results for our fixtures
+  # are rebuilt into test/corpus/.cache here.
+  corpus-scripts:
+    name: Corpus script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/sheetjs
+      - run: node --test scripts/corpus/*.test.mjs
+        env:
+          SHEETJS_DIR: ${{ runner.temp }}/sheetjs
+          REQUIRE_ORACLE: "1"
+
+  corpus-fixtures:
+    name: Corpus fixtures and oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/sheetjs
       - name: Corpus checks
         env:
           SHEETJS_DIR: ${{ runner.temp }}/sheetjs
           # fail instead of skipping the selftest's SheetJS cases if SheetJS is missing
           REQUIRE_ORACLE: "1"
         run: |
-          node --test scripts/corpus/*.test.mjs
           node scripts/corpus/generate.mjs --check
           node scripts/corpus/hidden-rows/generate.mjs --check
           node scripts/corpus/manifest.mjs
