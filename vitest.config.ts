@@ -9,6 +9,12 @@ export default defineConfig({
     testTimeout: 60_000,
     hookTimeout: 60_000,
     pool: "forks",
+    // Test files share their worker processes instead of each getting a
+    // fresh module graph: loading Effect and the readers again for every
+    // file cost 12-20% of the suite's CPU time. Files that replace a global
+    // put it back (vi.unstubAllGlobals, or finally blocks), and the
+    // watchdog below starts once per process.
+    isolate: false,
     setupFiles: ["test/setup/watchdog.ts"]
   }
 })

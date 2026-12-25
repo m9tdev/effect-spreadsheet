@@ -76,6 +76,9 @@ Read PLAN.md first. This is the project's rulebook.
   constant or the implementation, checking what the type checker already
   enforces, or only checking that code runs without asserting behaviour.
   Simple tests that cover real behaviour are fine.
+- Test files share worker processes (`isolate: false`): a test that
+  changes globals, process listeners or the module registry restores them
+  (`finally`, or `afterEach` with `vi.unstubAllGlobals()`/`vi.resetModules()`).
 - `pnpm check` (tsc) and `pnpm test` must pass before any merge.
 
 ## Process
