@@ -145,6 +145,20 @@ describe("cfb: reading", () => {
     expect(reasonOf(cfb.read(cfb.find("Workbook")!))).toBe("stream runs past the end of the file")
   })
 
+  it("a gathered stream ending the file reads its partial last sector exactly, and fails when the file is cut inside it", () => {
+    // runs of 2 and 18 sectors; the last one holds 10 000 - 19 * 512 = 272 bytes and ends the file
+    const bytes = relocated((j) => (j < 2 ? j : j + 1))
+    const exact = bytes.subarray(0, bytes.length - 512 + 272)
+    const read = readOk(openOk(exact), "Workbook")
+    expect(read).toEqual(pseudoRandom(10_000, 1))
+    expect(read.buffer).not.toBe(exact.buffer)
+    // one byte short of the stream, or only one byte of its last sector left
+    for (const cut of [bytes.length - 512 + 271, bytes.length - 512 + 1]) {
+      const cfb = openOk(bytes.subarray(0, cut))
+      expect(reasonOf(cfb.read(cfb.find("Workbook")!))).toBe("stream runs past the end of the file")
+    }
+  })
+
   it("reads version 4 files (4096-byte sectors), with 64-bit sizes", () => {
     const layout = writeCfb(SAMPLE, { version: 4 })
     expect(layout.sectorSize).toBe(4096)
