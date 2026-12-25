@@ -14,9 +14,48 @@ import { attr, type XmlAttributes } from "./tokenizer.ts"
 /** The value of attribute `name` as written, or `undefined` when it is absent. */
 export const string = (attributes: XmlAttributes, name: string): string | undefined => attr(attributes, name)
 
-/** `_xHHHH_` escapes in OOXML strings (ST_Xstring): one UTF-16 code unit each; `_x005F_` is `_`. */
-export const unescapeXstring = (s: string): string =>
-  s.indexOf("_x") < 0 ? s : s.replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+/** The value of a hex digit's character code, or -1. */
+const hexValue = (c: number): number => {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30
+  const l = c | 0x20
+  return l >= 0x61 && l <= 0x66 ? l - 0x57 : -1
+}
+
+/**
+ * `_xHHHH_` escapes in OOXML strings (ST_Xstring): one UTF-16 code unit each;
+ * `_x005F_` is `_`. Found left to right, each after the last one decoded;
+ * a `_x` that doesn't start one is text, and the search goes on from its `x`.
+ *
+ * The pieces are joined at the end, not added with `+=`: V8 keeps a string
+ * built by `+=` as a tree of its pieces, which costs about 100 to 200 bytes
+ * more per string while a shared-strings table holds it.
+ */
+export const unescapeXstring = (s: string): string => {
+  let at = s.indexOf("_x")
+  let parts: Array<string> | undefined
+  let from = 0
+  // progress: at moves forward each turn (past an escape, or one character on), or is -1
+  while (at >= 0) {
+    // past the end, charCodeAt gives NaN: no closing underscore, and no hex digit
+    if (s.charCodeAt(at + 6) === 0x5F) {
+      const a = hexValue(s.charCodeAt(at + 2))
+      const b = hexValue(s.charCodeAt(at + 3))
+      const c = hexValue(s.charCodeAt(at + 4))
+      const d = hexValue(s.charCodeAt(at + 5))
+      if ((a | b | c | d) >= 0) {
+        if (parts === undefined) parts = []
+        parts.push(s.slice(from, at), String.fromCharCode((a << 12) | (b << 8) | (c << 4) | d))
+        from = at + 7
+        at = s.indexOf("_x", from)
+        continue
+      }
+    }
+    at = s.indexOf("_x", at + 1)
+  }
+  if (parts === undefined) return s
+  parts.push(s.slice(from))
+  return parts.join("")
+}
 
 /** The value of attribute `name` with its `_xHHHH_` escapes decoded (ST_Xstring), or `undefined` when it is absent. */
 export const xstring = (attributes: XmlAttributes, name: string): string | undefined => {
