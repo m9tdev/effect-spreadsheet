@@ -47,7 +47,7 @@ const MAX_RECORDS_PER_TURN = 2 * Math.ceil(SLICE / MIN_RECORD_BYTES)
  * real with a date style, an inline string, every 7th row without cells,
  * every 1024th a row of 300 repeated blanks (sorted at its end).
  */
-const bigXlsb = (rows: number, method: "store" | "deflate" = "deflate") => {
+const buildBigXlsb = (rows: number, method: "store" | "deflate") => {
   const body: Array<Uint8Array> = []
   // progress: r up to rows
   for (let r = 0; r < rows; r++) {
@@ -57,6 +57,22 @@ const bigXlsb = (rows: number, method: "store" | "deflate" = "deflate") => {
     if (r % 1024 === 512) body.push(...Array.from({ length: 300 }, (_, k) => B.blank(300 - k)))
   }
   return B.xlsb({ strings: ["alpha", "beta", "gamma"], xfs: [0, 14], method, sheets: [{ name: "Big", part: B.sheetBin(body, { after: [B.mergeCell(0, 1, 0, 1)] }) }] })
+}
+
+/**
+ * Each size and method is built once per file: building the 200 000-row
+ * workbook takes seconds, and the tests only read it. Readers never write to
+ * their input, so the tests can share the bytes.
+ */
+const built = new Map<string, Promise<Uint8Array>>()
+const bigXlsb = (rows: number, method: "store" | "deflate" = "deflate"): Promise<Uint8Array> => {
+  const key = `${rows} ${method}`
+  let bytes = built.get(key)
+  if (bytes === undefined) {
+    bytes = buildBigXlsb(rows, method)
+    built.set(key, bytes)
+  }
+  return bytes
 }
 
 /** CPU time of this process for `repeat` runs, in ms (other processes' load doesn't count, unlike wall time). */
