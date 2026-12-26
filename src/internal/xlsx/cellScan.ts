@@ -21,8 +21,8 @@
  *   read them); `<is>` has none, and holds `<t>` elements only (they may
  *   have attributes, as `xml:space`), with text between them that has no
  *   `&`. Their text is decoded as the tokenizer decodes it (`<is>`'s
- *   joined); a `<v>`'s short text without references or CRs is left in
- *   place (`valueFrom`, `valueTo`).
+ *   joined); a `<v>`'s text is left in place (`valueFrom`, `valueTo`),
+ *   and decoded only where it is used as text (`valueOf`).
  * - Attributes the rules don't read have a name of letters and digits
  *   (and one colon), not starting with `xmlns`, given once, and a value
  *   in double quotes without `&`: the tokenizer accepts them unchanged,
@@ -68,6 +68,25 @@ const MAX_ATTRIBUTES = 8
  * end without a break, so none reads it while another writes it.
  */
 const NAMES = new Int32Array(2 * MAX_ATTRIBUTES)
+
+/** How a cell of a shared formula usually starts its `<f>`'s attributes (the formula's index follows). */
+const SHARED = " t=\"shared\" si=\""
+
+/**
+ * The tag's '>' when, from `p`, there are 1 to 9 digits, a closing quote
+ * and `/>` or `>`, the '>' at most at `last`: the attributes `t` and `si`
+ * alone, which the generic check takes as well (`attributes`). Else -1.
+ */
+const sharedEnd = (piece: string, p: number, last: number, scope: ChildScope): number => {
+  if (scope.attributes < 2) return -1
+  const digits = p
+  // progress: p increases, at most 9 times
+  while (p < digits + 9 && p <= last && piece.charCodeAt(p) >= 0x30 && piece.charCodeAt(p) <= 0x39) p++
+  if (p === digits || piece.charCodeAt(p) !== QUOTE) return -1
+  const c = piece.charCodeAt(p + 1)
+  const gt = c === GT ? p + 1 : c === SLASH && piece.charCodeAt(p + 2) === GT ? p + 2 : -1
+  return gt <= last ? gt : -1
+}
 
 /** The cell types the scan knows, as `t` writes them (the strings the cell decoder compares with). */
 export type CellType = "s" | "n" | "b" | "e" | "d" | "str" | "inlineStr"
@@ -122,15 +141,12 @@ export class CellScan {
   /** The style index, or -1 without one. */
   style = -1
   type: CellType | undefined
-  /** The text of the `<v>`, as `piece.slice(valueFrom, valueTo)`; -1 without a `<v>`. */
+  /**
+   * Where the text of the `<v>` is, as written: `piece[valueFrom, valueTo)`;
+   * -1 without a `<v>`. It isn't checked or decoded (`valueOf` does that).
+   */
   valueFrom = -1
   valueTo = -1
-  /**
-   * That text as the tokenizer gives it, if the scan sliced it (a long
-   * one, or one with references or CRs, which then differs from the
-   * slice), else `undefined`.
-   */
-  valueText: string | undefined
   /** The text of the `<f>`, decoded; `undefined` without one. */
   formula: string | undefined
   /** The text of the `<is>`: its `<t>` elements' text, decoded and joined (`_xHHHH_` escapes left); `undefined` without one. */
@@ -168,7 +184,6 @@ export class CellScan {
     this.type = undefined
     this.valueFrom = -1
     this.valueTo = -1
-    this.valueText = undefined
     this.formula = undefined
     this.inline = undefined
     // the start tag's '>' is at most here
@@ -258,6 +273,18 @@ export class CellScan {
       else return -1
       if (p < 0) return -1
     }
+  }
+
+  /**
+   * The `<v>`'s text as the tokenizer gives it, from the `piece` the cell
+   * was read in: `undefined` if a reference in it doesn't decode. A short
+   * text without references or CRs is the text as written.
+   */
+  valueOf(piece: string, scope: ChildScope): string | undefined {
+    const from = this.valueFrom
+    const to = this.valueTo
+    if (to - from <= SHORT_TEXT && isPlainShort(piece, from, to, true)) return piece.slice(from, to)
+    return scope.decode(piece.slice(from, to))
   }
 
   /** Whether the cell's prefix is at `piece[at]`. */
@@ -372,12 +399,6 @@ export class CellScan {
     const from = after + 1
     const to = this.elementText(piece, from, scope.textLength, 0x76)
     if (to < 0) return -1
-    // a short text without references or CRs is read in place, as written
-    if (to - from > SHORT_TEXT || !isPlainShort(piece, from, to, true)) {
-      const text = scope.decode(piece.slice(from, to))
-      if (text === undefined) return -1
-      this.valueText = text
-    }
     this.tags++
     this.valueFrom = from
     this.valueTo = to
@@ -387,7 +408,10 @@ export class CellScan {
   /** An `<f>` at `piece[lt]`: the position of its last '>', or -1. */
   private formulaText(piece: string, lt: number, scope: ChildScope): number {
     if (this.formula !== undefined) return -1
-    const gt = this.attributes(piece, lt + 2 + this.prefixLength, Math.min(this.limit, lt + scope.tagLength), scope)
+    const p = lt + 2 + this.prefixLength
+    const last = Math.min(this.limit, lt + scope.tagLength)
+    let gt = piece.startsWith(SHARED, p) ? sharedEnd(piece, p + SHARED.length, last, scope) : -1
+    if (gt < 0) gt = this.attributes(piece, p, last, scope)
     if (gt < 0) return -1
     this.tags++
     if (piece.charCodeAt(gt - 1) === SLASH) {

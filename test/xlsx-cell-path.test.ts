@@ -78,6 +78,14 @@ class Watched extends String {
   }
 }
 
+/** Numbers as a cell's `<v>` may hold them: up to 17 digits before and after a point, maybe an exponent. */
+const NUMERAL = fc.tuple(
+  fc.constantFrom("", "-"),
+  fc.stringMatching(/^[0-9]{1,17}$/),
+  fc.option(fc.stringMatching(/^[0-9]{0,17}$/), { nil: undefined }),
+  fc.option(fc.stringMatching(/^[eE][+-]?[0-9]{1,3}$/), { freq: 4, nil: undefined })
+).map(([sign, whole, fraction, exponent]) => `${sign}${whole}${fraction === undefined ? "" : `.${fraction}`}${exponent ?? ""}`)
+
 describe("xlsx cell path", () => {
   it("random and mutated worksheets give the same rows, error and work as the rules, however split", () => {
     fc.assert(
@@ -87,6 +95,21 @@ describe("xlsx cell path", () => {
       }),
       { numRuns: 3000 }
     )
+  })
+
+  it("reads numbers of up to 17 digits whole, with the value the rules give", () => {
+    fc.assert(
+      fc.property(fc.array(fc.tuple(NUMERAL, fc.constantFrom("", " s=\"1\"", " s=\"2\"")), { minLength: 1, maxLength: 8 }), SHEET_CONTEXT, (cells, ctx) => {
+        const xml = sheet(`<row r="1">${cells.map(([n, s]) => `<c${s}><v>${n}</v></c>`).join("")}</row>`)
+        expect(differSheet([xml], ctx)).toBeUndefined()
+      }),
+      { numRuns: 2000 }
+    )
+    // the digits alone are exact up to 15 of them; past that, the value is rounded once
+    const xml = sheet(`<row r="1"><c><v>123456789012345.6</v></c><c><v>0.1</v></c><c><v>-0.000000000000001</v></c><c><v>9007199254740993</v></c></row>`)
+    const { rows, whole } = same([xml])
+    expect(whole).toBe(4)
+    expect(rows[0]!.cells.map((c) => c._tag === "Number" && c.value)).toEqual([123456789012345.6, 0.1, -1e-15, 9007199254740992])
   })
 
   it("reads no character past the end of a piece, wherever the piece ends", () => {
