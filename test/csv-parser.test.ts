@@ -191,6 +191,29 @@ describe("csv parser: lifecycle", () => {
     assert.deepStrictEqual(cellsPerRow(rowsOf(p.feed("", true))), expected)
   })
 
+  it("the delimiter is guessed from the first 16 Ki chars only, in one piece or several", () => {
+    // two lines with `;`, then a line cut off at 16 Ki chars (left out of the
+    // guess); its 3 `,` come after the cut and would outvote the 2 `;`
+    const text = "a;b\nc;d\n" + "x".repeat(SNIFF_CHARS) + ",,,\n"
+    const firstRows = (rows: Array<Row>) => aoa(rows).slice(0, 2)
+    assert.deepStrictEqual(firstRows(rowsOf(parser().feed(text, true))), [["a", "b"], ["c", "d"]])
+    const p = parser()
+    assert.deepStrictEqual(rowsOf(p.feed(text.slice(0, 100), false)), [])
+    assert.deepStrictEqual(firstRows(rowsOf(p.feed(text.slice(100), true))), [["a", "b"], ["c", "d"]])
+  })
+
+  it("the last of the first 16 Ki chars counts in the guess, once", () => {
+    const firstRows = (text: string) => aoa(rowsOf(parser().feed(text, true))).slice(0, 2)
+    // a line break as that char ends a third line, with no `;` and 3 `,`:
+    // `;` is no longer on every line, and `,` is more frequent
+    const lineBreak = "a;b\nc;d\n" + "x".repeat(SNIFF_CHARS - 12) + ",,,\n" + "e;f\n"
+    assert.deepStrictEqual(firstRows(lineBreak), [["a;b"], ["c;d"]])
+    // a `,` as that char makes 2 in the line being read, against 3 `;` in all
+    // (counted twice, it would tie and win the tie-break)
+    const comma = "a;b\na;b;c\n" + "x".repeat(SNIFF_CHARS - 12) + ",," + "y\n"
+    assert.deepStrictEqual(firstRows(comma), [["a", "b"], ["a", "b", "c"]])
+  })
+
   it("after an error, every feed returns that same error", () => {
     const p = parser({ delimiter: ",", strict: true })
     assert.deepStrictEqual(aoa(rowsOf(p.feed('a\n"b"x\nc\n', false))), [["a"]])
