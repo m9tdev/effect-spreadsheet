@@ -76,6 +76,73 @@ interface Ready {
   readonly namer: RecordKeys.RecordKeys
   /** Set only for an explicit `header: [...]`. */
   readonly explicit: ExplicitColumns | undefined
+  /** The header-named keys in column order, each holding `defval`, or none (see `shapeOf`). */
+  readonly shape: Record<string, unknown> | undefined
+}
+
+/**
+ * How many header-named keys a shape is made for. Below 20 a record built
+ * key by key keeps a fast layout anyway, and a run of a small table would
+ * pay for the shape; past a few hundred, copying it was slower than
+ * building records key by key.
+ */
+const SHAPE_MIN_KEYS = 20
+const SHAPE_MAX_KEYS = 256
+
+/**
+ * An object with the header-named keys, in column order, each holding
+ * `defval` (undefined without one), that records start as a copy of: with
+ * `defval` every record (the copy is the fills), without it a record that
+ * has a value in every header-named column and no other. A record built
+ * key by key with computed keys gets a slow (dictionary) layout in V8
+ * (Node 24) at its 20th key; a copy keeps the shape's fast layout, so it is
+ * quicker to build and to read. The shape is built with
+ * `Object.defineProperty`, which V8 doesn't hold to that bound, before any
+ * record: building it after records made key by key was measured slower.
+ * The records are the same either way.
+ *
+ * The copy is made with `Object.assign` onto `{}`. A spread
+ * (`{ ...shape }`) was as fast for one shape, but several times slower than
+ * building key by key once it had copied a few shapes, as in a process that
+ * reads files with different headers. `Object.assign` sets a `__proto__`
+ * key as the prototype, so a header with that name gets no shape.
+ * Undefined for fewer than `SHAPE_MIN_KEYS` header-named keys or more than
+ * `SHAPE_MAX_KEYS`, or with a `__proto__` key.
+ */
+const shapeOf = (named: RecordKeys.RecordKeys["named"], defval: unknown): Record<string, unknown> | undefined => {
+  if (named.length < SHAPE_MIN_KEYS || named.length > SHAPE_MAX_KEYS) return undefined
+  const shape: Record<string, unknown> = {}
+  const property = { value: defval, enumerable: true, writable: true, configurable: true }
+  // progress: one header-named column per iteration
+  for (const [, key] of named) {
+    if (key === "__proto__") return undefined
+    Object.defineProperty(shape, key, property)
+  }
+  return shape
+}
+
+const readyWith = (namer: RecordKeys.RecordKeys, explicit: ExplicitColumns | undefined, defval: unknown): Ready => ({
+  _tag: "Ready",
+  namer,
+  explicit,
+  shape: shapeOf(namer.named, defval)
+})
+
+/**
+ * Whether a row's cells (one per column, in column order) are a value in
+ * each header-named column and in no other column.
+ */
+const valuesExactlyNamed = (
+  cells: ReadonlyArray<Cell.Cell>,
+  named: RecordKeys.RecordKeys["named"]
+): boolean => {
+  if (cells.length !== named.length) return false
+  // progress: k up to cells.length
+  for (let k = 0; k < cells.length; k++) {
+    const cell = cells[k]!
+    if (cell.column !== named[k]![0] || Cell.value(cell) === undefined) return false
+  }
+  return true
 }
 
 /**
@@ -122,7 +189,7 @@ export const validateHeader = (header: unknown): InvalidOption | undefined => {
 }
 
 /** The phase a run starts in, decided once from a valid `options.header`. */
-const initial = (header: RecordsOptions<unknown>["header"], meter: Meter): Phase => {
+const initial = (header: RecordsOptions<unknown>["header"], defval: unknown, meter: Meter): Phase => {
   if (header === "first-row") return { _tag: "AwaitFirstRow" }
   if (typeof header === "number") return { _tag: "AwaitRow", at: header }
   const names = header
@@ -137,15 +204,15 @@ const initial = (header: RecordsOptions<unknown>["header"], meter: Meter): Phase
     if (typeof name === "string") entries.push([column, name])
     else dropped.add(column)
   }
-  return { _tag: "Ready", namer: RecordKeys.make(entries, meter), explicit: { length: names.length, dropped } }
+  return readyWith(RecordKeys.make(entries, meter), { length: names.length, dropped }, defval)
 }
 
 /** `Ready` with names from the header row's cells (only the cells present), or none without a row. */
-const ready = (row: Row | undefined, meter: Meter): Ready => {
+const ready = (row: Row | undefined, defval: unknown, meter: Meter): Ready => {
   const entries: Array<RecordKeys.HeaderEntry> = []
   // progress: one header cell per iteration
   if (row !== undefined) for (const cell of headerCells(row.cells)) entries.push([cell.column, headerName(cell)])
-  return { _tag: "Ready", namer: RecordKeys.make(entries, meter), explicit: undefined }
+  return readyWith(RecordKeys.make(entries, meter), undefined, defval)
 }
 
 /**
@@ -198,7 +265,7 @@ export class RecordBuilder {
     this.maxCells = limits.maxCellsPerSheet
     this.maxFills = limits.maxRecordFields
     this.meter = meter
-    this.phase = initial(options.header, meter)
+    this.phase = initial(options.header, options.defval, meter)
   }
 
   private countCells(n: number): LimitExceeded | undefined {
@@ -234,7 +301,7 @@ export class RecordBuilder {
         if (row.index === phase.at) return this.header(row)
         // The header row isn't in the data (rows can be sparse): no names,
         // and this row is data.
-        const next = ready(undefined, this.meter)
+        const next = ready(undefined, this.options.defval, this.meter)
         this.phase = next
         return this.record(row, next, out)
       }
@@ -247,7 +314,7 @@ export class RecordBuilder {
   private header(row: Row): number | LimitExceeded {
     const over = this.countCells(row.cells.length)
     if (over !== undefined) return over
-    this.phase = ready(row, this.meter)
+    this.phase = ready(row, this.options.defval, this.meter)
     return 0
   }
 
@@ -263,10 +330,22 @@ export class RecordBuilder {
     const explicit = phase.explicit
     // One cell per column: the last one, also when it is Empty.
     const cells = lastPerColumn(row.cells)
-    const record: Record<string, unknown> = {}
+    let record: Record<string, unknown>
     let empty = true
     const defval = this.options.defval
-    if (defval !== undefined) {
+    if (defval === undefined) {
+      const over = this.countCells(row.cells.length)
+      if (over !== undefined) return over
+      if (phase.shape !== undefined && valuesExactlyNamed(cells, namer.named)) {
+        const named = namer.named
+        record = Object.assign({}, phase.shape)
+        // progress: one cell per iteration
+        for (let k = 0; k < cells.length; k++) set(record, named[k]![1], Cell.value(cells[k]!))
+        if (cells.length > 0 || this.options.blankRows) out.push(record)
+        return row.cells.length
+      }
+      record = {}
+    } else {
       const named = namer.named
       // Only header-named columns without a value in this row are fills;
       // count them before writing anything. progress: one cell per iteration.
@@ -276,11 +355,17 @@ export class RecordBuilder {
       }
       const over = this.countFills(named.length - valued)
       if (over !== undefined) return over
-      // progress: one header-named column per iteration
-      for (const [, key] of named) set(record, key, defval)
+      if (phase.shape === undefined) {
+        record = {}
+        // progress: one header-named column per iteration
+        for (const [, key] of named) set(record, key, defval)
+      } else {
+        // the fills: the shape holds defval at every header-named key
+        record = Object.assign({}, phase.shape)
+      }
+      const tooMany = this.countCells(row.cells.length)
+      if (tooMany !== undefined) return tooMany
     }
-    const over = this.countCells(row.cells.length)
-    if (over !== undefined) return over
     // progress: one cell per iteration
     for (const cell of cells) {
       if (explicit !== undefined && (cell.column >= explicit.length || explicit.dropped.has(cell.column))) continue

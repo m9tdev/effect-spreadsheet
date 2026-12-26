@@ -221,6 +221,136 @@ describe("toRecords", () => {
     assert.deepStrictEqual(recs(blank, { header: "first-row", blankRows: true }), [{}])
   })
 
+  it("keys come in header column order, then unnamed columns, whichever cells a row has", () => {
+    // header a, b, c at columns 0, 1, 2; the six rows below, 5 times
+    const header: Row = { index: 0, hidden: false, cells: [Cell.text(0, "a"), Cell.text(1, "b"), Cell.text(2, "c")] }
+    const row = (index: number, cells: Array<Cell.Cell>): Row => ({ index, hidden: false, cells })
+    const six: Array<Row> = [
+      // a value in every named column
+      row(1, [Cell.number(0, 1), Cell.text(1, "x"), Cell.boolean(2, true)]),
+      // as many cells as names, but one in an unnamed column
+      row(2, [Cell.number(0, 2), Cell.text(1, "y"), Cell.text(3, "far")]),
+      // every named column, one of them Empty
+      row(3, [Cell.number(0, 3), Cell.empty(1), Cell.text(2, "z")]),
+      // a named column missing
+      row(4, [Cell.number(0, 4), Cell.text(2, "w")]),
+      // every named column, then an unnamed one
+      row(5, [Cell.number(0, 5), Cell.text(1, "v"), Cell.text(2, "u"), Cell.text(4, "t")]),
+      row(6, [Cell.number(0, 6), Cell.text(1, "s"), Cell.text(2, "r")])
+    ]
+    const times = 5
+    const rows: Array<Row> = [header]
+    // progress: t up to times
+    for (let t = 0; t < times; t++) for (const r of six) rows.push({ ...r, index: rows.length })
+    const repeated = <A>(once: Array<A>): Array<A> => Array.from({ length: times }, () => once).flat()
+    const entries = (records: ReadonlyArray<object>) => records.map((record) => Object.entries(record))
+    // with the __EMPTY keys of the first round's unnamed columns
+    assert.deepStrictEqual(entries(recs(rows, { header: "first-row" })), repeated([
+      [["a", 1], ["b", "x"], ["c", true]],
+      [["a", 2], ["b", "y"], ["__EMPTY", "far"]],
+      [["a", 3], ["c", "z"]],
+      [["a", 4], ["c", "w"]],
+      [["a", 5], ["b", "v"], ["c", "u"], ["__EMPTY_1", "t"]],
+      [["a", 6], ["b", "s"], ["c", "r"]]
+    ]))
+    assert.deepStrictEqual(entries(recs(rows, { header: "first-row", defval: null })), repeated([
+      [["a", 1], ["b", "x"], ["c", true]],
+      [["a", 2], ["b", "y"], ["c", null], ["__EMPTY", "far"]],
+      [["a", 3], ["b", null], ["c", "z"]],
+      [["a", 4], ["b", null], ["c", "w"]],
+      [["a", 5], ["b", "v"], ["c", "u"], ["__EMPTY_1", "t"]],
+      [["a", 6], ["b", "s"], ["c", "r"]]
+    ]))
+    // an explicit header that drops column 1: rows with a value in columns 0 and 2 only
+    assert.deepStrictEqual(entries(recs(rows.slice(1), { header: ["a", null, "c"] })), repeated([
+      [["a", 1], ["c", true]],
+      [["a", 2]],
+      [["a", 3], ["c", "z"]],
+      [["a", 4], ["c", "w"]],
+      [["a", 5], ["c", "u"]],
+      [["a", 6], ["c", "r"]]
+    ]))
+  })
+
+  it("with a header of 20 names or more, keys come in column order whichever cells a row has", () => {
+    // named columns 0-2 and 5-24 (column 5 is `n5`, or `__proto__` in a
+    // second run); columns 3, 4 and 25-30 have no name
+    // progress: one run per iteration
+    for (const proto of [false, true]) {
+      const named = [0, 1, 2, ...Array.from({ length: 20 }, (_, i) => 5 + i)]
+      const nameOf = (c: number) => (c < 3 ? "abc"[c]! : c === 5 && proto ? "__proto__" : `n${c}`)
+      const header: Row = { index: 0, hidden: false, cells: named.map((c) => Cell.text(c, nameOf(c))) }
+      // which columns a row has, by kind, cycling through the row's index
+      const patterns: Array<(c: number) => "value" | "empty" | "none"> = [
+        (c) => (named.includes(c) ? "value" : "none"), // every named column
+        (c) => (c === 1 ? "none" : c === 3 || named.includes(c) ? "value" : "none"), // one named column missing, one unnamed
+        (c) => (c === 6 ? "empty" : named.includes(c) ? "value" : "none"), // every named column, one Empty
+        (c) => (named.includes(c) || c === 4 ? "value" : "none"), // every named column and an unnamed one
+        (c) => (named.includes(c) || c === 30 ? "value" : "none"), // every named column and one past them
+        (c) => (c !== 24 && named.includes(c) ? "value" : "none"), // the columns of the row before, but its last two
+        (c) => (c !== 5 && (named.includes(c) || c === 4) ? "value" : "none"), // no value in column 5, an unnamed column
+        // as many cells as names, but each in another column than the name at its place
+        (c) => (c !== 0 && (named.includes(c) || c === 30) ? "value" : "none")
+      ]
+      // after row 160 (20 rows of each kind above), rows of many column sets:
+      // two named columns missing, and one of the unnamed columns 25-30
+      const distinct = (r: number) => (c: number) =>
+        c === named[r % 23] || c === named[(r * 7 + 3) % 23] ? "none" : named.includes(c) || c === 25 + (r % 6) ? "value" : "none"
+      const rows: Array<Row> = [header]
+      // progress: r up to 320
+      for (let r = 1; r <= 320; r++) {
+        const kind = r <= 160 ? patterns[r % patterns.length]! : distinct(r)
+        const cells: Array<Cell.Cell> = []
+        // progress: c up to 31
+        for (let c = 0; c < 31; c++) {
+          const k = kind(c)
+          if (k === "value") cells.push(Cell.number(c, r * 100 + c))
+          else if (k === "empty") cells.push(Cell.empty(c))
+        }
+        rows.push({ index: r, hidden: false, cells })
+      }
+      // the documented keys: a cell's column name or its __EMPTY key (given on
+      // first data in that column), in column order; with defval, the named
+      // columns first, each with its value or defval
+      const keyOfUnnamed = new Map<number, string>()
+      const unnamedKey = (c: number) => {
+        if (!keyOfUnnamed.has(c)) keyOfUnnamed.set(c, keyOfUnnamed.size === 0 ? "__EMPTY" : `__EMPTY_${keyOfUnnamed.size}`)
+        return keyOfUnnamed.get(c)!
+      }
+      const valued = (row: Row) => row.cells.filter((cell) => cell._tag !== "Empty")
+      const plain = rows.slice(1).map((row) =>
+        valued(row).map((cell): [string, unknown] => [named.includes(cell.column) ? nameOf(cell.column) : unnamedKey(cell.column), Cell.value(cell)])
+      )
+      const filled = rows.slice(1).map((row): Array<[string, unknown]> => {
+        const cells = valued(row)
+        return [
+          ...named.map((c): [string, unknown] => [nameOf(c), cells.find((cell) => cell.column === c)?.value ?? null]),
+          ...cells.filter((cell) => !named.includes(cell.column)).map((cell): [string, unknown] => [unnamedKey(cell.column), cell.value])
+        ]
+      })
+      const entries = (records: ReadonlyArray<object>) => records.map((record): Array<[string, unknown]> => Object.entries(record))
+      assert.deepStrictEqual(entries(recs(rows, { header: "first-row" })), plain)
+      assert.deepStrictEqual(entries(recs(rows, { header: "first-row", defval: null })), filled)
+      for (const record of recs(rows, { header: "first-row", defval: null })) assert.strictEqual(Object.getPrototypeOf(record), Object.prototype)
+    }
+  })
+
+  it("records of a wide header keep every key in column order", () => {
+    // wider than the widest record shape kept, and narrower
+    for (const width of [300, 40]) {
+      const names = Array.from({ length: width }, (_, c) => `k${width - c}`)
+      const rows: Array<Row> = [{ index: 0, hidden: false, cells: names.map((name, c) => Cell.text(c, name)) }]
+      // progress: r up to 40
+      for (let r = 1; r <= 40; r++) {
+        rows.push({ index: r, hidden: false, cells: names.map((_, c) => Cell.number(c, r * c)).filter((_, c) => r % 2 === 1 || c !== 7) })
+      }
+      const want = (r: number): Array<[string, unknown]> => names.map((name, c) => [name, r % 2 === 0 && c === 7 ? "-" : r * c])
+      assert.deepStrictEqual(recs(rows, { header: "first-row", defval: "-" }).map((record): Array<[string, unknown]> => Object.entries(record)), Array.from({ length: 40 }, (_, i) => want(i + 1)))
+      const dense = recs(rows.filter((row) => row.index % 2 === 1 || row.index === 0), { header: "first-row" })
+      assert.deepStrictEqual(dense.map((record): Array<[string, unknown]> => Object.entries(record)), Array.from({ length: 20 }, (_, i) => want(2 * i + 1)))
+    }
+  })
+
   it.effect("cells count against maxCellsPerSheet, defval fills against maxRecordFields", () =>
     Effect.gen(function*() {
       const rows = yield* csvRows("a,b,c\n1\n2\n3\n")
@@ -248,6 +378,24 @@ describe("toRecords", () => {
         Stream.runCollect(Spreadsheet.toRecords(Stream.fromIterable(rows), { header: "first-row", defval: null }))
       ).pipe(Effect.provide(SpreadsheetLimits.layer({ maxRecordFields: 5 })))
       assert.strictEqual(streamError._tag === "LimitExceeded" && streamError.limit, "maxRecordFields")
+    }))
+
+  it.effect("with a header of 20 names or more and defval, cells still count against maxCellsPerSheet", () =>
+    Effect.gen(function*() {
+      const names = Array.from({ length: 20 }, (_, i) => `h${i}`)
+      const rows: Array<Row> = [0, 1, 2].map((index) => ({
+        index,
+        hidden: false,
+        cells: names.map((name, c) => (index === 0 ? Cell.text(c, name) : Cell.number(c, index * c)))
+      }))
+      // 20 header cells, then 20 per record: the second record is past 50
+      const error = yield* Effect.flip(
+        Spreadsheet.toRecords(rows, { header: "first-row", defval: null, limits: { maxCellsPerSheet: 50 } })
+      )
+      assert(error._tag === "LimitExceeded")
+      assert.deepStrictEqual([error.limit, error.max, error.actual], ["maxCellsPerSheet", 50, 60])
+      const ok = yield* Spreadsheet.toRecords(rows, { header: "first-row", defval: null, limits: { maxCellsPerSheet: 60 } })
+      assert.strictEqual(ok.length, 2)
     }))
 
   it.effect("a dense file with defval needs no fills: 60 000 x 20 values stay under maxRecordFields", () =>
