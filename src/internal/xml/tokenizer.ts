@@ -251,6 +251,16 @@ export class XmlTokenizer implements XmlElement {
 
   private text: Array<string> = []
   private textLength = 0
+  /** Whether the text run has a '&' or a CR (else it is handed on as it is). */
+  private textPlain = true
+  /**
+   * In the current piece: where the next '&' and CR are, at or after the
+   * last position asked about (the piece's length if there is none), or -1
+   * before the first question. Text runs and tags are asked about in
+   * order, so each piece is searched once in all.
+   */
+  private ampAt = -1
+  private crAt = -1
 
   private readonly stack: Array<string> = []
   /** The depth (stack length) of the element whose subtree is skipped, or 0. */
@@ -319,6 +329,8 @@ export class XmlTokenizer implements XmlElement {
     const n = chunk.length
     let error: Status
     let i = 0
+    this.ampAt = -1
+    this.crAt = -1
     // progress: every branch moves i forward by at least 1, or stops the
     // loop with an error
     while (i < n) {
@@ -329,6 +341,7 @@ export class XmlTokenizer implements XmlElement {
         this.work += end - i + 1
         if (end > i) {
           if (this.textLength === 0) this.textStart = this.consumed + i
+          if (this.textPlain && (this.ampIn(chunk, i, end) || this.crIn(chunk, i, end))) this.textPlain = false
           error = this.addText(chunk.slice(i, end))
           if (error !== undefined) break
         }
@@ -381,6 +394,26 @@ export class XmlTokenizer implements XmlElement {
     return undefined
   }
 
+  /** Whether the current piece has a '&' in `[from, to)`; asked with `from` never decreasing within a piece. */
+  private ampIn(chunk: string, from: number, to: number): boolean {
+    let at = this.ampAt
+    if (at < from) {
+      at = chunk.indexOf("&", from)
+      this.ampAt = at = at < 0 ? chunk.length : at
+    }
+    return at < to
+  }
+
+  /** Whether the current piece has a CR in `[from, to)`, as {@link ampIn} asks. */
+  private crIn(chunk: string, from: number, to: number): boolean {
+    let at = this.crAt
+    if (at < from) {
+      at = chunk.indexOf("\r", from)
+      this.crAt = at = at < 0 ? chunk.length : at
+    }
+    return at < to
+  }
+
   private addText(s: string): Status {
     this.text.push(s)
     this.textLength += s.length
@@ -393,9 +426,11 @@ export class XmlTokenizer implements XmlElement {
   private flushText(): Status {
     if (this.textLength === 0) return undefined
     const raw = this.text.length === 1 ? this.text[0]! : this.text.join("")
+    const plain = this.textPlain
+    this.work += this.textLength
     this.text = []
     this.textLength = 0
-    this.work += raw.length
+    this.textPlain = true
     if (this.stack.length === 0) {
       // only whitespace may sit outside the root element
       // progress: k increases up to raw.length
@@ -405,6 +440,7 @@ export class XmlTokenizer implements XmlElement {
       return undefined
     }
     // line ends are normalized first (XML 1.0 §2.11), so &#13; survives
+    if (plain) return this.deliverText(raw)
     const value = this.decode(normalizeLineEnds(raw), this.textStart)
     if (typeof value !== "string") return value
     return this.deliverText(value)
@@ -550,13 +586,13 @@ export class XmlTokenizer implements XmlElement {
     let error: Status
     if (tag.parts.length === 0) {
       this.work += j - i
-      error = start ? this.startTag(chunk, i, j) : this.endTag(chunk, i, j)
+      error = start ? this.startTag(chunk, i, j, true) : this.endTag(chunk, i, j)
     } else {
       tag.parts.push(chunk.slice(i, j))
       const markup = tag.parts.join("")
       tag.parts.length = 0
       this.work += markup.length
-      error = start ? this.startTag(markup, 0, markup.length) : this.endTag(markup, 0, markup.length)
+      error = start ? this.startTag(markup, 0, markup.length, false) : this.endTag(markup, 0, markup.length)
     }
     return error ?? j + 1
   }
@@ -632,7 +668,7 @@ export class XmlTokenizer implements XmlElement {
    * (a range of a piece, or the whole of a tag joined from several). Its
    * values and the markup around them are within bounds (`scanTag`).
    */
-  private startTag(src: string, from: number, to: number): Status {
+  private startTag(src: string, from: number, to: number, inPiece: boolean): Status {
     let n = to
     let selfClosing = false
     // (before `from` is the '<' or nothing, so an empty tag is not self-closing)
@@ -684,7 +720,9 @@ export class XmlTokenizer implements XmlElement {
       const raw = src.slice(q + 1, close)
       // literal whitespace becomes a space (XML 1.0 §3.3.3) before references
       // are decoded, so &#10; and &#9; survive
-      const value = this.decode(normalizeAttribute(raw), this.markupStart)
+      const value = inPiece && !this.ampIn(src, q + 1, close)
+        ? normalizeAttribute(raw)
+        : this.decode(normalizeAttribute(raw), this.markupStart)
       if (typeof value !== "string") return value
       attributes.push([name, value])
       p = close + 1
