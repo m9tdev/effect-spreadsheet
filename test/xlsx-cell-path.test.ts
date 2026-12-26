@@ -7,6 +7,7 @@
  */
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
+import { CellScan } from "../src/internal/xlsx/cellScan.ts"
 import type { SheetContext } from "../src/internal/xlsx/sheet.ts"
 import { SheetRows } from "../src/internal/xlsx/sheet.ts"
 import { XmlTokenizer } from "../src/internal/xml/tokenizer.ts"
@@ -68,12 +69,35 @@ const same = (pieces: ReadonlyArray<string>, ctx: SheetContext = context()): Out
 
 const sheet = (data: string) => `<worksheet><sheetData>${data}</sheetData></worksheet>`
 
+/** A piece that counts the reads of its characters past its end. */
+class Watched extends String {
+  past = 0
+  override charCodeAt(index: number): number {
+    if (index >= this.length) this.past++
+    return super.charCodeAt(index)
+  }
+}
+
 describe("xlsx cell path", () => {
   it("random and mutated worksheets give the same rows, error and work as the rules, however split", () => {
     fc.assert(
       fc.property(SHEET_DOCUMENT, CUTS, SHEET_CONTEXT, fc.boolean(), (doc, cuts, ctx, fastPaths) => {
         expect(differSheet([doc], ctx, fastPaths)).toBeUndefined()
         expect(differSheet(splitAt(doc, cuts), ctx, fastPaths)).toBeUndefined()
+      }),
+      { numRuns: 3000 }
+    )
+  })
+
+  it("reads no character past the end of a piece, wherever the piece ends", () => {
+    const scope = { depthLeft: 10, tagLength: 2000, textLength: 2000, attributes: 64, decode: (raw: string) => raw, tags: 0 }
+    const scan = new CellScan()
+    fc.assert(
+      fc.property(SHEET_DOCUMENT, fc.nat(), (doc, cut) => {
+        const piece = new Watched(doc.slice(0, doc.length === 0 ? 0 : cut % (doc.length + 1)))
+        // progress: at moves to the next '<'
+        for (let at = piece.indexOf("<"); at >= 0; at = piece.indexOf("<", at + 1)) scan.read(piece as unknown as string, at, scope)
+        expect(piece.past).toBe(0)
       }),
       { numRuns: 3000 }
     )

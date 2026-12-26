@@ -32,10 +32,11 @@
  *   direct children: elements nested deeper (in an `<extLst>`) are skipped.
  * - Cells of the usual shape (`<c r="B7" s="3" t="s"><v>12</v></c>`) are
  *   read whole, in place (`CellScan`), when all of one lies within a
- *   piece: decoded and added as the rules would, without the tokenizer's
- *   events for them. Any other cell, or one whose reading would fail or
- *   reach a limit, is read through the rules, which give the error. The
- *   rows, errors and work are the same either way.
+ *   piece, short of its last few characters: decoded and added as the
+ *   rules would, without the tokenizer's events for them. Any other cell,
+ *   or one whose reading would fail or reach a limit, is read through the
+ *   rules, which give the error. The rows, errors and work are the same
+ *   either way.
  * - Nothing is sized by the declared `<dimension>`; cost follows the cells
  *   present. Limits: row and column indexes, rows and cells per sheet,
  *   string lengths, and the XML limits.

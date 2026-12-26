@@ -5,9 +5,10 @@
  * one pass over its characters, without the tokenizer's events, the path
  * rules or an attribute list.
  *
- * It takes a cell of this shape, all of it within the piece, and leaves
- * anything else to the tokenizer and the rules (`ChildReader`), which then
- * read it as usual and report what is wrong:
+ * It takes a cell of this shape, all of it within the piece and short of
+ * its last characters (`MARGIN`), and leaves anything else to the
+ * tokenizer and the rules (`ChildReader`), which then read it as usual and
+ * report what is wrong:
  * - `<c>`, with a prefix or none (`<x:c>`: its children have the same one),
  *   and only `r`, `s` and `t` attributes, each at most once, written
  *   `name="value"` after a space: `r` a reference of 1 to 3 capital
@@ -46,6 +47,17 @@ const EQUALS = 0x3D
 const AMP = 0x26
 const CR = 0x0D
 const COLON = 0x3A
+
+/**
+ * How far from the end of the piece the scan keeps its marks: a cell
+ * starts, and each of its tags and texts ends, at least this many
+ * characters before it. From a mark the scan reads at most 20 characters
+ * on before it checks the next one, so it never reads past the end of the
+ * piece. (Read there, `charCodeAt` gives NaN, and the compiled scan, once
+ * it has seen one, handles every character code more slowly.) A cell
+ * nearer the end is left to the tokenizer, as one cut by the end is.
+ */
+const MARGIN = 32
 
 /** The most attributes a tag the scan doesn't read may have (the tokenizer's fast paths take no more). */
 const MAX_ATTRIBUTES = 8
@@ -127,13 +139,17 @@ export class CellScan {
   /** Where the cell's prefix starts, and its length with the colon (0 without one). */
   private prefixAt = 0
   private prefixLength = 0
+  /** The last position a mark may be at in the piece (see `MARGIN`). */
+  private limit = 0
 
   /**
    * Reads the cell at `piece[at]` (its '<'): the position after its last
    * '>', with the fields set; or -1 if it isn't of the shape this takes.
    */
   read(piece: string, at: number, scope: ChildScope): number {
-    if (scope.depthLeft < 1) return -1
+    const limit = piece.length - MARGIN
+    if (scope.depthLeft < 1 || at > limit) return -1
+    this.limit = limit
     // the prefix: letters and digits up to a colon, else none
     let p = at + 1
     // progress: p increases, at most MAX_PREFIX + 1 times
@@ -156,7 +172,7 @@ export class CellScan {
     this.formula = undefined
     this.inline = undefined
     // the start tag's '>' is at most here
-    const last = Math.min(piece.length - 1, at + scope.tagLength)
+    const last = Math.min(limit, at + scope.tagLength)
     p++
     let seen = 0
     let count = 0
@@ -258,9 +274,9 @@ export class CellScan {
    * decode) or is longer than a text may be.
    */
   private text(piece: string, from: number, scope: ChildScope): number {
-    if (piece.charCodeAt(from) === LT) return from
+    if (piece.charCodeAt(from) === LT) return from <= this.limit ? from : -1
     const lt = piece.indexOf("<", from)
-    if (lt < 0 || lt - from > scope.textLength) return -1
+    if (lt < 0 || lt > this.limit || lt - from > scope.textLength) return -1
     const plain = lt - from <= SHORT_TEXT ? isPlainShort(piece, from, lt, false) : piece.slice(from, lt).indexOf("&") < 0
     return plain ? lt : -1
   }
@@ -337,7 +353,7 @@ export class CellScan {
    */
   private elementText(piece: string, from: number, room: number, name: number): number {
     const to = piece.indexOf("<", from)
-    if (to < 0 || to - from > room) return -1
+    if (to < 0 || to > this.limit || to - from > room) return -1
     return this.endTag(piece, to, name, -1) < 0 ? -1 : to
   }
 
@@ -371,7 +387,7 @@ export class CellScan {
   /** An `<f>` at `piece[lt]`: the position of its last '>', or -1. */
   private formulaText(piece: string, lt: number, scope: ChildScope): number {
     if (this.formula !== undefined) return -1
-    const gt = this.attributes(piece, lt + 2 + this.prefixLength, Math.min(piece.length - 1, lt + scope.tagLength), scope)
+    const gt = this.attributes(piece, lt + 2 + this.prefixLength, Math.min(this.limit, lt + scope.tagLength), scope)
     if (gt < 0) return -1
     this.tags++
     if (piece.charCodeAt(gt - 1) === SLASH) {
@@ -407,7 +423,7 @@ export class CellScan {
         return gt
       }
       if (!this.prefixed(piece, at + 1) || piece.charCodeAt(at + 1 + this.prefixLength) !== 0x74) return -1
-      const gt = this.attributes(piece, at + 2 + this.prefixLength, Math.min(piece.length - 1, at + scope.tagLength), scope)
+      const gt = this.attributes(piece, at + 2 + this.prefixLength, Math.min(this.limit, at + scope.tagLength), scope)
       if (gt < 0) return -1
       this.tags++
       if (piece.charCodeAt(gt - 1) === SLASH) {
