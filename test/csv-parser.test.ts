@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as Result from "effect/Result"
+import fc from "fast-check"
 import * as Cell from "../src/Cell.ts"
 import { CsvParser } from "../src/internal/csv/parser.ts"
 import { SNIFF_CHARS } from "../src/internal/csv/sniff.ts"
@@ -238,5 +239,67 @@ describe("csv parser: lifecycle", () => {
     assert.deepStrictEqual(rowsOf(p.feed("c\n", false)), [])
     assert.deepStrictEqual(rowsOf(p.feed("d\n", true)), [])
     assert.strictEqual(p.error, undefined)
+  })
+})
+
+describe("csv parser: field lengths", () => {
+  /** A field's text in CSV: quoted when it must be, or when `quote` says so; `"` doubled inside quotes. */
+  const encode = (value: string, quote: boolean) =>
+    quote || /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value
+
+  /** Feeds `text` cut at `cuts`, with `,` and `maxStringLength`; the rows, or the limit that stopped it. */
+  const parse = (text: string, cuts: ReadonlyArray<number>, maxStringLength: number) => {
+    const p = new CsvParser({
+      delimiter: 0x2C,
+      inferTypes: false,
+      strict: true,
+      limits: { ...SpreadsheetLimits.defaults, maxStringLength }
+    })
+    const at = [...new Set([0, ...cuts.filter((c) => c < text.length), text.length])].sort((a, b) => a - b)
+    const rows: Array<Row> = []
+    // progress: k increases up to at.length - 1 (the text is never empty: at has 0 and its length)
+    for (let k = 0; k + 1 < at.length; k++) {
+      const r = p.feed(text.slice(at[k]!, at[k + 1]!), k + 2 === at.length)
+      if (Result.isFailure(r)) return { limit: r.failure._tag === "LimitExceeded" ? r.failure.limit : r.failure._tag }
+      rows.push(...r.success)
+      if (p.error !== undefined) return { limit: p.error._tag === "LimitExceeded" ? p.error.limit : p.error._tag }
+    }
+    return { rows: aoa(rows) }
+  }
+
+  it("a field's length is its text's, however it is quoted, escaped or cut", () => {
+    // plain text (left unquoted, so its parts come from where the pieces are cut) or any text (quoted)
+    const plain = fc.array(fc.constantFrom("a", "é"), { maxLength: 8 })
+    const any = fc.array(fc.constantFrom("a", "é", '"', ",", "\r\n", "\n", "\r"), { maxLength: 6 })
+    const value = fc.oneof(plain, any).map((parts) => parts.join(""))
+    const row = fc.array(fc.tuple(value, fc.boolean()), { minLength: 1, maxLength: 4 })
+    fc.assert(
+      fc.property(
+        fc.array(fc.tuple(row, fc.boolean()), { minLength: 1, maxLength: 5 }),
+        fc.array(fc.nat({ max: 200 }), { maxLength: 16 }),
+        (rows, cuts) => {
+          const text = rows.map(([fields, crlf]) => fields.map(([v, q]) => encode(v, q)).join(",") + (crlf ? "\r\n" : "\n")).join("")
+          // every non-empty field is a cell; an empty one leaves a hole
+          const expected = rows.map(([fields]) => {
+            const cells = fields.map(([v]) => (v === "" ? undefined : v))
+            // progress: cells.length decreases
+            while (cells.length > 0 && cells[cells.length - 1] === undefined) cells.pop()
+            return cells
+          })
+          const longest = Math.max(...rows.flatMap(([fields]) => fields.map(([v]) => v.length)))
+          // at the longest field's length every field fits; one less, the longest is over
+          assert.deepStrictEqual(parse(text, cuts, longest), { rows: expected })
+          if (longest > 0) assert.deepStrictEqual(parse(text, cuts, longest - 1), { limit: "maxStringLength" })
+        }
+      ),
+      { numRuns: 500 }
+    )
+  })
+
+  it("a field cut across pieces counts all its parts against maxStringLength", () => {
+    assert.deepStrictEqual(parse("abc,d\n", [1], 3), { rows: [["abc", "d"]] })
+    assert.deepStrictEqual(parse("abc,d\n", [1], 2), { limit: "maxStringLength" })
+    assert.deepStrictEqual(parse('"a""b",d\n', [3], 2), { limit: "maxStringLength" })
+    assert.deepStrictEqual(parse('"a""b",d\n', [3], 3), { rows: [['a"b', "d"]] })
   })
 })
