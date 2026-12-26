@@ -158,6 +158,19 @@ describe("xml tokenizer: documents", () => {
     }
   })
 
+  it("decodes a reference in the text right after a long start tag joined from two pieces", () => {
+    const pieces = [`<r><a x="${"y".repeat(60)}`, `"/>&amp;b</r>`]
+    const { events, error } = tokenize(pieces)
+    expect(error).toBeUndefined()
+    expect(events).toEqual([
+      ["open", "r", []],
+      ["open", "a", [["x", "y".repeat(60)]]],
+      ["close", "a"],
+      ["text", "&b"],
+      ["close", "r"]
+    ])
+  })
+
   it("any splitting of the input gives the same events, with work linear in the input", () => {
     fc.assert(
       fc.property(fc.array(fc.nat(SHEET.length), { maxLength: 40 }), (cuts) => {
