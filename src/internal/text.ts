@@ -310,7 +310,8 @@ export class TextInput<E = never> {
     this.consumed += at
     this.phase = { _tag: "Choosing", parts: [], bytes: 0 }
     return Result.mapBoth(this.step(bytes.subarray(at), last), {
-      onSuccess: (text) => before + text,
+      // `join`, not `+`: a flat string, as the CSV lexer wants (see `lexFields`)
+      onSuccess: (text) => (before.length === 0 ? text : [before, text].join("")),
       onFailure: (invalid) => ({ offset: invalid.offset, before: before + invalid.before })
     })
   }
@@ -426,7 +427,10 @@ const unfinished = (tail: Uint8Array): Uint8Array => {
 /** `bytes` decoded in stream mode, then the decoder flushed if `last`. */
 const decodeAll = (decoder: TextDecoder, bytes: Uint8Array, last: boolean): string => {
   const text = bytes.length === 0 ? "" : decoder.decode(bytes, { stream: true })
-  return last ? text + decoder.decode() : text
+  if (!last) return text
+  // `join`, not `+`: a flat string, as the CSV lexer wants (see `lexFields`)
+  const rest = decoder.decode()
+  return rest.length === 0 ? text : [text, rest].join("")
 }
 
 /** Adds `bytes` to the held ones: all of them once there are `enough`, or at the end of the input. */
