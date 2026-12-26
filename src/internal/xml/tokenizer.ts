@@ -61,6 +61,14 @@
  * wrong. The events, the errors and the work counted are the same either
  * way.
  *
+ * A handler may also read an element's children itself (`readChildren`):
+ * a part reader that knows the usual shape of an element (a worksheet's
+ * cells) reads a whole child in place, start tag to end tag, instead of
+ * taking its events; it gives up on anything else, before any change, and
+ * the tokenizer then reads the child as usual. It reads only what the
+ * tokenizer would read without an error or a limit, and the tokenizer
+ * counts the same work for it.
+ *
  * @internal
  */
 import { absurd } from "effect/Function"
@@ -105,6 +113,45 @@ export interface XmlElement {
    * tags get `undefined`). Unlike `skip`, the events still come.
    */
   readonly omitText: () => void
+  /**
+   * Offers the element's direct children to `reader` first: at each child's
+   * '<' (a start tag, within a piece), the reader may read the whole child
+   * in place instead of the tokenizer (see `ChildReader`). Ignored inside
+   * an element whose text is collected or left out, and while another
+   * element's children are offered (the outer one keeps them).
+   */
+  readonly readChildren: (reader: ChildReader) => void
+}
+
+/**
+ * Reads one whole child element in place, from `piece[at]`, its '<': its
+ * start tag, its content and its end tag, all within the piece. Returns the
+ * position after its last '>' and sets `scope.tags`; or returns -1, having
+ * changed nothing, and the tokenizer reads the child as usual.
+ *
+ * A reader takes the place of the tokenizer and the handler for the child:
+ * it must take only what the tokenizer reads without an error or a limit
+ * (tags and text only, within `scope`'s bounds, well-formed names and
+ * attributes, references that decode), and do with it what the handler
+ * would do with its events. Then the events, errors and work are the same
+ * as if the tokenizer had read the child.
+ */
+export type ChildReader = (piece: string, at: number, scope: ChildScope) => number
+
+/** What a child reader is told of the tokenizer's bounds, and tells it back. */
+export interface ChildScope {
+  /** How many levels the document may still go below the reading element: the child is one, its children two. */
+  readonly depthLeft: number
+  /** The longest tag a reader may take: its characters after the '<', the '>' included. */
+  readonly tagLength: number
+  /** The longest text a reader may take: one run, and one element's collected text. */
+  readonly textLength: number
+  /** The most attributes a tag a reader takes may have. */
+  readonly attributes: number
+  /** Text as the tokenizer gives it (line ends normalized, references decoded), or `undefined` if a reference is invalid. */
+  readonly decode: (raw: string) => string | undefined
+  /** Set by the reader when it returns a position: how many tags it read (a start, end or empty-element tag each). */
+  tags: number
 }
 
 /**
@@ -368,6 +415,12 @@ export class XmlTokenizer implements XmlElement {
   private request: "none" | "skip" | "collect" | "omit" = "none"
   private requestPrior = 0
   private phase: Phase = "Prolog"
+  /** The reader of the element whose children are offered (`readChildren`), its depth (-1: none), and its bounds. */
+  private reader: ChildReader | undefined
+  private readerAt = -1
+  private scope: { -readonly [K in keyof ChildScope]: ChildScope[K] } | undefined
+  /** The reader the handler's `open` asked for (undefined outside `open`). */
+  private readerRequest: ChildReader | undefined
   /** Characters fed before the current piece. */
   private consumed = 0
   /** Offset of the current markup's '<' (for errors). */
@@ -407,6 +460,10 @@ export class XmlTokenizer implements XmlElement {
 
   omitText(): void {
     this.request = "omit"
+  }
+
+  readChildren(reader: ChildReader): void {
+    this.readerRequest = reader
   }
 
   /** Hands the piece's work to the meter. */
@@ -454,6 +511,14 @@ export class XmlTokenizer implements XmlElement {
           // NaN when the piece ends after '<'
           const first = chunk.charCodeAt(lt + 1)
           if (lt + 1 < n && first !== 0x21 && first !== 0x3F) {
+            if (this.readerAt === this.stack.length && first !== 0x2F) {
+              const read = this.readChild(chunk, lt)
+              if (read >= 0) {
+                // (read is past the child's '>', so i moves forward)
+                i = read
+                continue
+              }
+            }
             const fast = first === 0x2F ? this.fastEndTag(chunk, lt + 1) : this.fastStartTag(chunk, lt + 1)
             if (fast !== -1) {
               if (typeof fast !== "number") {
@@ -928,6 +993,40 @@ export class XmlTokenizer implements XmlElement {
     return this.openElement(element, attributes, selfClosing) ?? end + 1
   }
 
+  /**
+   * Offers the child at `chunk[lt]` (its '<') to the reader: the position
+   * after it, or -1 if the reader leaves it. The work counted is the
+   * general scan's for the same tags and text, from `lt` up to `end`:
+   * `2 × (end − lt) − 2 × tags − 1`. (It scans each tag to its '>' and
+   * reads it again, scans each text and joins it, and searches for each
+   * '<'; the search that found the first one is counted already.)
+   */
+  private readChild(chunk: string, lt: number): number {
+    const scope = this.scope!
+    scope.depthLeft = this.limits.maxXmlDepth - this.stack.length
+    scope.tags = 0
+    const end = this.reader!(chunk, lt, scope)
+    if (end < 0) return -1
+    this.work += 2 * (end - lt) - 2 * scope.tags - 1
+    this.fastTags += scope.tags
+    return end
+  }
+
+  /** The bounds a child reader gets: those of the fast paths. Made once, when a reader is first asked for. */
+  private childScope(): NonNullable<XmlTokenizer["scope"]> {
+    return (this.scope ??= {
+      depthLeft: 0,
+      tagLength: this.fastTag,
+      textLength: this.limits.maxStringLength,
+      attributes: this.fastAttributes,
+      decode: (raw) => {
+        const value = this.decode(normalizeLineEnds(raw), 0)
+        return typeof value === "string" ? value : undefined
+      },
+      tags: 0
+    })
+  }
+
   /** Opens an element whose start tag is read and checked: the handler's `open`, and what it asks for. */
   private openElement(element: Name, attributes: XmlAttributes, selfClosing: boolean): Status {
     this.phase = "Root"
@@ -936,12 +1035,21 @@ export class XmlTokenizer implements XmlElement {
       const error = this.handler.open(element.local, attributes, this)
       const request = this.request
       this.request = "none"
+      const reader = this.readerRequest
+      this.readerRequest = undefined
       if (error !== undefined) return error
       if (request === "skip") this.skipAt = this.stack.length
       else if (request === "collect" && this.collectAt === 0 && this.omitAt === 0) {
         this.collectAt = this.stack.length
         this.collectedLength = this.requestPrior
       } else if (request === "omit" && this.omitAt === 0) this.omitAt = this.stack.length
+      // (none of the element's text is collected or left out, so neither is
+      // its children's, which the reader reads)
+      if (reader !== undefined && request !== "skip" && !selfClosing && this.readerAt < 0 && this.collectAt === 0 && this.omitAt === 0) {
+        this.childScope()
+        this.reader = reader
+        this.readerAt = this.stack.length
+      }
     }
     return selfClosing ? this.closeElement() : undefined
   }
@@ -990,6 +1098,10 @@ export class XmlTokenizer implements XmlElement {
       return undefined
     }
     if (depth === this.omitAt) this.omitAt = 0
+    if (depth === this.readerAt) {
+      this.readerAt = -1
+      this.reader = undefined
+    }
     let text: string | undefined
     if (depth === this.collectAt) {
       const parts = this.collected
