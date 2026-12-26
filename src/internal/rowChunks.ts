@@ -39,8 +39,12 @@ export const CHUNK_CELLS = 1024
  */
 export const cutsRowsFor = (runtime: { readonly setImmediate?: unknown }): boolean => typeof runtime.setImmediate !== "function"
 
-/** Whether this runtime's rows are cut. */
-const CUTS_ROWS = cutsRowsFor(globalThis)
+/**
+ * Whether this runtime's rows are cut. The library's own types (web
+ * standard, no Node types) don't declare `setImmediate`, so `globalThis` is
+ * read as maybe having it.
+ */
+const CUTS_ROWS = cutsRowsFor(globalThis as { readonly setImmediate?: unknown })
 
 /** What a row costs in a chunk: its cells, at least 1. */
 const cost = (row: Row): number => (row.cells.length > 0 ? row.cells.length : 1)
