@@ -112,18 +112,47 @@ describe("xlsx cell path", () => {
     expect(rows[0]!.cells.map((c) => c._tag === "Number" && c.value)).toEqual([123456789012345.6, 0.1, -1e-15, 9007199254740992])
   })
 
+  it("reads a shared formula's cells whole, with the formula the rules give", () => {
+    const xml = sheet(
+      `<row r="1"><c r="A1"><f t="shared" si="0"/><v>1</v></c><c r="B1"><f t="shared" si="12" /><v>2</v></c>` +
+        `<c r="C1"><f t="shared" si="3">A1+1</f><v>3</v></c><c r="D1"><f t="shared" si="4" ref="D1:D9">B1</f><v>4</v></c></row>`
+    )
+    const { rows, whole } = same([xml])
+    expect(whole).toBe(4)
+    expect(rows[0]!.cells).toEqual([
+      { _tag: "Number", column: 0, value: 1 },
+      { _tag: "Number", column: 1, value: 2 },
+      { _tag: "Number", column: 2, value: 3, formula: "A1+1" },
+      { _tag: "Number", column: 3, value: 4, formula: "B1" }
+    ])
+  })
+
   it("reads no character past the end of a piece, wherever the piece ends", () => {
     const scope = { depthLeft: 10, tagLength: 2000, textLength: 2000, attributes: 64, decode: (raw: string) => raw, tags: 0 }
     const scan = new CellScan()
     fc.assert(
-      fc.property(SHEET_DOCUMENT, fc.nat(), (doc, cut) => {
-        const piece = new Watched(doc.slice(0, doc.length === 0 ? 0 : cut % (doc.length + 1)))
-        // progress: at moves to the next '<'
-        for (let at = piece.indexOf("<"); at >= 0; at = piece.indexOf("<", at + 1)) scan.read(piece as unknown as string, at, scope)
-        expect(piece.past).toBe(0)
+      fc.property(SHEET_DOCUMENT, (doc) => {
+        // progress: cut increases up to doc.length
+        for (let cut = 0; cut <= doc.length; cut++) {
+          const piece = new Watched(doc.slice(0, cut))
+          // progress: at moves to the next '<'
+          for (let at = piece.indexOf("<"); at >= 0; at = piece.indexOf("<", at + 1)) scan.read(piece as unknown as string, at, scope)
+          expect(piece.past, `${doc.slice(0, cut)}`).toBe(0)
+        }
       }),
-      { numRuns: 3000 }
+      { numRuns: 300 }
     )
+    // the longest prefix the scan takes makes its longest reads past a mark
+    const p = "abcdefghijklmno:"
+    const cell = `<${p}c r="A1"><${p}f t="shared" si="0"/><${p}v>1</${p}v></${p}c>`
+    const doc = `<${p}sheetData><${p}row>${cell.repeat(3)}</${p}row></${p}sheetData>`
+    // progress: cut increases up to doc.length
+    for (let cut = 0; cut <= doc.length; cut++) {
+      const piece = new Watched(doc.slice(0, cut))
+      // progress: at moves to the next '<'
+      for (let at = piece.indexOf("<"); at >= 0; at = piece.indexOf("<", at + 1)) scan.read(piece as unknown as string, at, scope)
+      expect(piece.past, String(cut)).toBe(0)
+    }
   })
 
   it("reads the usual cells whole, with the values the rules give", () => {
@@ -207,6 +236,10 @@ describe("xlsx cell path", () => {
       `<c><f xmlns:y="urn:y">A1</f><v>1</v></c>`,
       `<c><f a="&amp;">A1</f><v>1</v></c>`,
       `<c><f>A1<g/></f></c>`,
+      `<c><f t="shared" si="1x>A1</f><v>1</v></c>`,
+      `<c><f t="shared" si="0"x>A1</f><v>1</v></c>`,
+      `<c><f t="shared" si="0"/x><v>1</v></c>`,
+      `<c><f t="shared" si="0" a&c="1">A1</f><v>1</v></c>`,
       `<c t="inlineStr"><is><r><t>x</t></r></is></c>`,
       `<c t="inlineStr"><is><t>x</t><rPh><t>y</t></rPh></is></c>`,
       `<c t="inlineStr"><is a="1"><t>x</t></is></c>`,
@@ -221,6 +254,8 @@ describe("xlsx cell path", () => {
       `<c t="s"><v>x</v></c>`,
       `<c><v>1e400</v></c>`,
       `<c><v>abc</v></c>`,
+      `<c><v>-</v></c>`,
+      `<c><v>.</v></c>`,
       `<c t="b"><v>2</v></c>`,
       `<c t="d"><v>x</v></c>`,
       `<c r="A2"><v>1</v></c>`,
@@ -279,6 +314,10 @@ describe("xlsx cell path", () => {
     const formula = sheet(`<row><c><f a="1" b="2" c="3">A1</f><v>1</v></c></row>`)
     expect(same([formula], context({ maxXmlAttributes: 3 })).whole).toBe(1)
     expect(same([formula], context({ maxXmlAttributes: 2 })).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxXmlAttributes" })
+    // and so do a shared formula's two
+    const shared = sheet(`<row><c><f t="shared" si="0"/><v>1</v></c></row>`)
+    expect(same([shared], context({ maxXmlAttributes: 2 })).whole).toBe(1)
+    expect(same([shared], context({ maxXmlAttributes: 1 })).error).toMatchObject({ _tag: "LimitExceeded", limit: "maxXmlAttributes" })
     // an inline string's <t> is at depth 6
     const inline = sheet(`<row r="1"><c t="inlineStr"><is><t>x</t></is></c></row>`)
     expect(same([inline], context({ maxXmlDepth: 6 })).whole).toBe(1)
@@ -309,7 +348,8 @@ describe("xlsx cell path", () => {
       [10, `<c><is><t>123456</t><t>78901</t></is></c>`]
     ]
     for (const [max, cell] of cases) {
-      const { error, whole } = same([`<sheetData><row>${cell}</row></sheetData>`], context({ maxStringLength: max }))
+      // (rows after it, so that the cell isn't near the end of the piece, which it would leave to the rules anyway)
+      const { error, whole } = same([`<sheetData><row>${cell}</row>${"<row/>".repeat(8)}</sheetData>`], context({ maxStringLength: max }))
       expect(error, cell).toMatchObject({ _tag: "LimitExceeded", limit: "maxStringLength" })
       expect(whole, cell).toBe(0)
     }
