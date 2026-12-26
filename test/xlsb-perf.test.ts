@@ -87,7 +87,8 @@ const cpuMs = async (run: () => Promise<unknown>, repeat: number): Promise<numbe
 describe("xlsb: 200 000 rows", () => {
   for (const method of ["deflate", "store"] as const) {
     it(`stream (${method}) with at most one slice of records between event-loop turns, every hidden row included`, async () => {
-      const wb = await Effect.runPromise(Xlsb.read(await bigXlsb(ROWS, method)))
+      const bytes = await bigXlsb(ROWS, method)
+      const wb = await Effect.runPromise(Xlsb.read(bytes))
       let rows = 0
       let hidden = 0
       const records = counter("records")
@@ -107,9 +108,12 @@ describe("xlsb: 200 000 rows", () => {
       expect([B.rk(0, 0).length, SLICE_BYTES]).toEqual([MIN_RECORD_BYTES, SLICE])
       expect(run.maxPerTurn).toBeLessThanOrEqual(MAX_RECORDS_PER_TURN)
       expect(run.yields).toBeGreaterThanOrEqual(ROWS / (SLICE_BYTES / 2))
+      // the details pass, on a fresh workbook: after the complete rows read, details give what it kept
+      const fresh = await Effect.runPromise(Xlsb.read(bytes))
       const detailRecords = counter("records")
-      const details = await countYields(() => Effect.runPromise(metered(detailRecords, Workbook.sheetDetails(wb, 0))), detailRecords.total)
+      const details = await countYields(() => Effect.runPromise(metered(detailRecords, Workbook.sheetDetails(fresh, 0))), detailRecords.total)
       expect(details.value.merges).toHaveLength(1)
+      expect(detailRecords.total()).toBeGreaterThanOrEqual(ROWS)
       expect(details.maxPerTurn).toBeLessThanOrEqual(MAX_RECORDS_PER_TURN)
     }, 300_000)
   }
