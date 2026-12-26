@@ -42,6 +42,48 @@ export const compressed = (bytes: Uint8Array): string => {
 }
 
 /**
+ * The shortest 16-bit string, in code units, that `decodeWide` hands to the
+ * decoder rather than putting it together itself.
+ */
+export const DECODER_UNITS = 32
+
+/**
+ * The code units of one short string, by its length: at most
+ * `DECODER_UNITS - 1` arrays (lengths 1 to 31), each of a fixed size, made
+ * for the first string of its length. An array keeps its length, which
+ * engines handle faster than one array whose length changes from one string
+ * to the next. Every call overwrites all of its array's units before using
+ * them.
+ */
+const unitsByLength: Array<Array<number> | undefined> = []
+
+/**
+ * 16-bit (UTF-16LE) characters, as text. A `TextDecoder` call costs about
+ * the same for any short string, and in browsers that cost is two to three
+ * times that of putting the string together from its code units with
+ * `String.fromCharCode`, so strings shorter than `DECODER_UNITS` units are
+ * put together that way. Outside the surrogates (U+D800 to U+DFFF) each code
+ * unit is the character the decoder gives for it, U+FEFF included (the
+ * decoder keeps a byte-order mark: `ignoreBOM`), so the text is the same.
+ * A string with a surrogate in it goes to the decoder, which pairs them and
+ * turns a lone one into U+FFFD; so does one with an odd byte, which it ends
+ * with U+FFFD, and every longer one.
+ */
+export const decodeWide = (bytes: Uint8Array): string => {
+  const length = bytes.length
+  if (length >= 2 * DECODER_UNITS || (length & 1) !== 0) return utf16.decode(bytes)
+  const n = length >> 1
+  const units = (unitsByLength[n] ??= new Array<number>(n).fill(0))
+  // progress: k increases by one up to n
+  for (let k = 0; k < n; k++) {
+    const unit = bytes[2 * k]! | (bytes[2 * k + 1]! << 8)
+    if ((unit & 0xF800) === 0xD800) return utf16.decode(bytes)
+    units[k] = unit
+  }
+  return String.fromCharCode.apply(null, units)
+}
+
+/**
  * The data of one logical record: a record's data, then the data of each
  * `CONTINUE` record right after it (MS-XLS 2.1.4: a record over 8 224
  * bytes goes on in `CONTINUE`s), read lazily. Each `CONTINUE`'s header is
@@ -244,7 +286,7 @@ export class RecordCursor {
           }
         }
         const slice = this.bytes.subarray(from, to)
-        parts.push(wide ? utf16.decode(slice) : compressed(slice))
+        parts.push(wide ? decodeWide(slice) : compressed(slice))
       }
       this.at += take * width
       this.known -= take * width
