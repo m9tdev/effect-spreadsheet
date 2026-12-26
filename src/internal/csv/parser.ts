@@ -48,8 +48,9 @@ type Phase =
 
 /**
  * A piece is parsed in steps: the first step of a read is 256 characters,
- * each next one twice the last, up to 64 Ki (a whole 64 KiB slice of UTF-8),
- * and the rows of each step are handed on before the next step is parsed.
+ * each next one four times the last, up to 64 Ki (a whole 64 KiB slice of
+ * UTF-8), and a step also ends after 4096 rows. The rows of each step are
+ * handed on before the next step is parsed.
  *
  * Why: V8 decides whether a call site's objects (here the cells) are
  * allocated straight in the old generation from a sample of them, the ones
@@ -61,11 +62,20 @@ type Phase =
  * the whole sample alive, and a consumer that drops each row then reads up
  * to twice as slowly, with several times the heap. Small first steps let
  * those rows go early. The steps reach 64 Ki characters within the first
- * 64 Ki characters of the input, so each later slice is one step, with no
- * extra pull.
+ * 22 Ki characters of the input, so the first slice takes 5 steps and each
+ * later one a single step, unless its rows are short.
+ *
+ * Rows of a few characters are the other way round: a 64 KiB slice of
+ * them is tens of thousands of rows, all alive until the consumer takes
+ * the chunk, and they survive the young-generation GCs that run meanwhile,
+ * which copy them. Ending a step at 4096 rows lets them die young; rows
+ * longer than 16 characters (line break included) never reach it within a
+ * step.
  */
 const FIRST_STEP_CHARS = 256
+const STEP_GROWTH = 4
 const STEP_CHARS = 64 * 1024
+const STEP_ROWS = 4096
 
 export class CsvParser {
   private phase: Phase
@@ -167,15 +177,14 @@ export class CsvParser {
     const text = this.backlog
     const from = this.backlogAt
     const to = Math.min(text.length, from + this.stepChars)
-    this.stepChars = Math.min(STEP_CHARS, 2 * this.stepChars)
-    const parsed = tokenizer.parse(text, from, to)
-    const last = to === text.length
-    if (last || parsed !== undefined) {
-      this.backlog = ""
-      this.backlogAt = 0
-    } else {
-      this.backlogAt = to
-    }
+    this.stepChars = Math.min(STEP_CHARS, STEP_GROWTH * this.stepChars)
+    // where the step stopped: `to`, or after its STEP_ROWS-th row (so past `from`)
+    const at = tokenizer.parse(text, from, to)
+    const parsed = tokenizer.failure
+    const last = at === text.length
+    // the piece is done once all parsed, or stopped by an error
+    if (last || parsed !== undefined) this.backlog = ""
+    else this.backlogAt = at
     return this.step(tokenizer, parsed, last && this.backlogFinal)
   }
 
@@ -308,7 +317,8 @@ class Tokenizer implements FieldSink, LexState {
     this.rowIndex = index + 1
     this.cells = []
     this.column = 0
-    return true
+    // false ends the step (not an error): its rows go on first
+    return this.out.length < STEP_ROWS
   }
 
   afterQuote(at: number): boolean {
@@ -323,16 +333,22 @@ class Tokenizer implements FieldSink, LexState {
       : true
   }
 
+  /** The error that stopped tokenizing, if any. */
+  get failure(): SpreadsheetError | undefined {
+    return this.error
+  }
+
   /**
    * Tokenizes a piece from `from` to `to` (the first piece starts after
    * `start`); a piece may take several calls, each going on where the last
-   * stopped. Stops at the first error and returns it.
+   * stopped. Returns where it stopped: `to`, after `STEP_ROWS` rows, or at
+   * the first error (then in `failure`).
    */
-  parse(s: string, from: number, to: number): SpreadsheetError | undefined {
-    lexFields(s, from, this, this.ends, this, to)
+  parse(s: string, from: number, to: number): number {
+    const at = lexFields(s, from, this, this.ends, this, to)
     // error offsets count from the piece's start until it is all tokenized
-    if (to === s.length) this.consumed += s.length
-    return this.error
+    if (at === s.length) this.consumed += s.length
+    return at
   }
 
   /** End of input: ends the last record, if one has started. Returns the error, if any. */
@@ -345,6 +361,7 @@ class Tokenizer implements FieldSink, LexState {
       })
     }
     if (!this.recordStarted) return undefined
+    // endRecord's false may only end a step: the error, if any, says
     return this.endField("", 0, 0) && this.endRecord() ? undefined : this.error
   }
 }

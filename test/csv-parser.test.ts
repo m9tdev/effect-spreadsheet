@@ -134,29 +134,43 @@ describe("csv parser: tokenizer states across pieces", () => {
 describe("csv parser: steps", () => {
   const lines = (n: number) => "ab\n".repeat(n)
 
-  it("push parses only a first step of a big piece, and drain the rest in growing steps, to the rows feed gives", () => {
-    const text = lines(30_000)
+  /** The rows of each step of a piece: `push`, then `drain` until nothing is backlogged. */
+  const stepsOf = (p: CsvParser, text: string): Array<Array<Row>> => {
+    const steps = [rowsOf(p.push(text, false))]
+    // progress: each drain parses at least one character of the backlog
+    while (p.backlogged) steps.push(rowsOf(p.drain()))
+    return steps
+  }
+
+  it("push parses only a first step of a big piece, and drain the rest in growing steps of at most 64 Ki characters", () => {
+    // rows of 100 characters: the steps are bounded by characters, not rows
+    const long = (n: number) => `${"x".repeat(99)}\n`.repeat(n)
     const p = parser({ delimiter: "," })
-    const steps = [rowsOf(p.push(text, false)).length]
-    // progress: each drain parses at least one character of the backlog
-    while (p.backlogged) steps.push(rowsOf(p.drain()).length)
-    // the first step is a few hundred characters, the steps then grow
-    assert.isAtMost(steps[0]!, 100)
-    assert.isAtMost(steps.length, 12)
-    for (let k = 1; k < steps.length - 1; k++) assert.isAbove(steps[k]!, steps[k - 1]!)
-    assert.strictEqual(steps.reduce((a, b) => a + b, 0), 30_000)
+    const steps = stepsOf(p, long(2000)).map((rows) => rows.length)
+    // the first step is a few hundred characters, the next ones grow
+    assert.isAtMost(steps[0]!, 3)
+    assert.isAbove(steps[1]!, steps[0]!)
+    assert.isAbove(steps[2]!, steps[1]!)
+    assert.isAtMost(Math.max(...steps), Math.ceil(65536 / 100))
+    assert.isAtMost(steps.length, 10)
+    assert.strictEqual(steps.reduce((a, b) => a + b, 0), 2000)
     // a later piece of 64 Ki characters is one step
-    assert.strictEqual(rowsOf(p.push(lines(21_000), false)).length, 21_000)
+    assert.strictEqual(rowsOf(p.push(long(655), false)).length, 655)
     assert.isFalse(p.backlogged)
-    // the steps stop growing at a 64 KiB slice's characters: a bigger piece takes several
-    const big = lines(70_000)
-    const parts = [rowsOf(p.push(big, false)).length]
-    // progress: each drain parses at least one character of the backlog
-    while (p.backlogged) parts.push(rowsOf(p.drain()).length)
-    assert.strictEqual(parts.reduce((a, b) => a + b, 0), 70_000)
-    assert.isAtMost(Math.max(...parts), Math.ceil(65536 / 3))
     // and feed gives the same rows in one go
-    assert.strictEqual(rowsOf(parser({ delimiter: "," }).feed(text, false)).length, 30_000)
+    assert.strictEqual(rowsOf(parser({ delimiter: "," }).feed(long(2000), false)).length, 2000)
+  })
+
+  it("a step also ends after 4096 rows, and the next one goes on right after the last row: LF, CRLF, CR, blank lines", () => {
+    for (const line of ["ab\n", "a\r\n", "a\r", "\n", "\r\n"]) {
+      const p = parser({ delimiter: "," })
+      const steps = stepsOf(p, line.repeat(30_000))
+      assert.isAtMost(Math.max(...steps.map((rows) => rows.length)), 4096, JSON.stringify(line))
+      const rows = steps.flat()
+      assert.deepStrictEqual(rows.map((r) => r.index), Array.from({ length: 30_000 }, (_, k) => k), JSON.stringify(line))
+      const value = line.replace(/[\r\n]/g, "")
+      assert.isTrue(aoa(rows).every((row) => row.join() === value), JSON.stringify(line))
+    }
   })
 
   it("error offsets count from the start of the input in every step", () => {

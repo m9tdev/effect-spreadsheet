@@ -87,8 +87,8 @@ export const lexState = (): LexState => ({ mode: Mode.FieldStart, skipLF: false,
  * `text` for each part but the last, and the last part (maybe empty) with
  * the field's end, so an unquoted field within one piece is one call.
  * Each method returns true to go on, or false to stop lexing (the sink
- * keeps why); after false the lexer returns at once and the state is not
- * meant to be lexed further.
+ * keeps why); after false the lexer returns at once. Only after `endRecord`
+ * is the state meant to be lexed further, from where the lexer stopped.
  */
 export interface FieldSink {
   /** Characters `from` to `to` (exclusive, `to > from`) of `s` belong to the current field. */
@@ -100,8 +100,11 @@ export interface FieldSink {
    */
   endField(s: string, from: number, to: number): boolean
   /**
-   * The record ends at the line break that ended its last field.
-   * `started`: the record had a character before its line break.
+   * The record ends at the line break that ended its last field; it comes
+   * once the line break is passed (both characters of a CRLF in the same
+   * piece), so false here stops the lexer right after the record, at the
+   * place a later call can go on from. `started`: the record had a
+   * character before its line break.
    */
   endRecord(started: boolean): boolean
   /**
@@ -116,9 +119,10 @@ export interface FieldSink {
  * Lexes `s` from `from` to `to` (exclusive; the end of `s` by default),
  * reporting to `sink` and keeping its place in `state` for the next piece
  * (which may be the rest of `s`). Stops at `to`, or as soon as the sink
- * returns false.
+ * returns false. Returns where it stopped: `to`, or just after the record
+ * whose `endRecord` returned false.
  */
-export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink, to: number = s.length): void => {
+export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink, to: number = s.length): number => {
   const n = to
   let i = from
   // the state in locals while lexing (the hot loop), written back at the end
@@ -196,15 +200,16 @@ export const lexFields = (s: string, from: number, state: LexState, ends: FieldE
     }
     const had = started || i > last
     started = false
-    if (!sink.endRecord(had)) break
     i++
     if (c === CR) {
       // a LF right after belongs to this line break, also in the next piece
       if (i === n) skipLF = true
       else if (s.charCodeAt(i) === LF) i++
     }
+    if (!sink.endRecord(had)) break
   }
   state.mode = mode
   state.recordStarted = started
   state.skipLF = skipLF
+  return i
 }

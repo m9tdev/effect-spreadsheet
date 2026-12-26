@@ -248,6 +248,36 @@ describe("csv lexer", () => {
       { numRuns: 2000 }
     )
   })
+
+  it("a sink that stops at every record: lexing again from where it stopped gives the same fields, records and state", () => {
+    // the lexer stops right after the line break (a whole CRLF when both are in the piece)
+    class Pausing extends Recorder {
+      override endRecord(started: boolean): boolean {
+        super.endRecord(started)
+        return false
+      }
+    }
+    const alphabet = fc.constantFrom("a", "é", ",", '"', '""', "\r", "\n", "\r\n")
+    fc.assert(
+      fc.property(fc.array(alphabet, { maxLength: 60 }).map((xs) => xs.join("")), (text) => {
+        const state = lexState()
+        const sink = new Pausing()
+        const ends = fieldEnds([0x2C])
+        let at = 0
+        let calls = 0
+        // progress: each call ends a record (and moves past it) or lexes to the end
+        while (at < text.length) {
+          const next = lexFields(text, at, state, ends, sink)
+          assert.isAbove(next, at)
+          at = next
+          calls++
+        }
+        assert.deepStrictEqual({ events: sink.events, state, open: sink.field }, lex([text]))
+        assert.isAtLeast(calls, sink.events.filter((e) => e[0] === "record").length)
+      }),
+      { numRuns: 2000 }
+    )
+  })
 })
 
 describe("csv delimiter guess", () => {

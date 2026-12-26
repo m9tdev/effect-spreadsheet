@@ -704,7 +704,18 @@ describe("csv: streaming", () => {
       const sizes = Array.from(chunks).map((c) => c.length)
       assert.strictEqual(sizes.reduce((a, b) => a + b, 0), 100_000)
       assert.isAtMost(sizes[0]!, Math.ceil(256 / line.length) + 1)
-      assert.isAtMost(sizes.length, 42 + 10)
+      // the first slice in a few steps, every later one in one
+      assert.isAtMost(sizes.length, 42 + 4)
+    }
+  })
+
+  it("rows of a few characters come at most 4096 to a chunk", async () => {
+    // a 64 KiB slice of blank lines is 65 536 rows
+    for (const line of ["\n", "a\r\n"]) {
+      const chunks = await Effect.runPromise(Stream.runCollect(Stream.chunks(Csv.rows(enc(line.repeat(300_000))))))
+      const sizes = Array.from(chunks).map((c) => c.length)
+      assert.strictEqual(sizes.reduce((a, b) => a + b, 0), 300_000)
+      assert.isAtMost(Math.max(...sizes), 4096)
     }
   })
 
