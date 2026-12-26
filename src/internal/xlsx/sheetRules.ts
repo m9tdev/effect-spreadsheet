@@ -27,6 +27,11 @@
  * - An `<extLst>` is skipped whole, wherever it is: in the worksheet, a row,
  *   a cell or an inline string. Each opaque element needs its own path to it.
  *
+ * The layout pass passes over runs of rows and cells by a pattern, without
+ * their events (`RUNS` in details.ts): a rule added here that the layout
+ * pass would run on a row or a cell (a rule of its own, or a forbidden
+ * nesting) must be matched there.
+ *
  * @internal
  */
 import type { SpreadsheetError } from "../../SpreadsheetError.ts"
@@ -42,6 +47,7 @@ const INLINE = `${CELL}/is`
 
 /** What one pass over a worksheet part does with the elements it reads; the elements it leaves are matched all the same. */
 export interface SheetPass {
+  readonly sheetData?: XmlRule
   readonly row?: XmlRule
   /** A cell; its `open` may skip it ("skip"), and then its children aren't read. */
   readonly cell?: XmlRule
@@ -68,6 +74,7 @@ export const sheetRules = (part: string, pass: SheetPass): XmlRules => ({
   skip: [EXTENSIONS, `${SHEET_DATA}${EXTENSIONS}`, `${INLINE}${EXTENSIONS}`],
   opaque: [SHEET_DATA, CELL],
   on: {
+    [SHEET_DATA]: pass.sheetData ?? {},
     [ROW]: pass.row ?? {},
     [CELL]: pass.cell ?? {},
     [VALUE]: pass.value ?? {},
