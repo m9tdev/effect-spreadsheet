@@ -177,6 +177,13 @@ class Tokenizer implements FieldSink, LexState {
   skipLF = false
   recordStarted = false
   private field = ""
+  /**
+   * `field.length`, kept as a number: `field` and the values made from it
+   * are strings of many internal kinds (cut, joined, one- or two-byte), and
+   * a `.length` read that has seen them all is slow for the rest of the
+   * process.
+   */
+  private fieldLength = 0
   private column = 0
   private cells: Array<Cell.Cell> = []
   private rowIndex = 0
@@ -211,20 +218,24 @@ class Tokenizer implements FieldSink, LexState {
 
   text(s: string, from: number, to: number): boolean {
     this.field += s.slice(from, to)
+    const length = this.fieldLength + to - from
+    this.fieldLength = length
     const max = this.options.limits.maxStringLength
-    return this.field.length > max
-      ? this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: this.field.length }))
+    return length > max
+      ? this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: length }))
       : true
   }
 
   endField(s: string, from: number, to: number): boolean {
     // the field's text so far, then its last part (most fields are only that)
     let value = this.field
+    let length = this.fieldLength
     if (to > from) {
-      value = value.length === 0 ? s.slice(from, to) : value + s.slice(from, to)
+      value = length === 0 ? s.slice(from, to) : value + s.slice(from, to)
+      length += to - from
       const max = this.options.limits.maxStringLength
-      if (value.length > max) {
-        return this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: value.length }))
+      if (length > max) {
+        return this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: length }))
       }
     }
     const column = this.column
@@ -234,8 +245,9 @@ class Tokenizer implements FieldSink, LexState {
     }
     this.column = column + 1
     this.field = ""
+    this.fieldLength = 0
     // An empty field emits no cell; every emitted cell counts.
-    if (value.length === 0) return true
+    if (length === 0) return true
     const maxCells = this.options.limits.maxCellsPerSheet
     if (++this.cellCount > maxCells) {
       return this.fail(new LimitExceeded({ limit: "maxCellsPerSheet", max: maxCells, actual: this.cellCount }))
