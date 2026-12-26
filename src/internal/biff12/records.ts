@@ -119,8 +119,10 @@ export class RecordSplitter {
         }
       } else if (this.state === SIZE) {
         const byte = chunk[at++]!
-        // 4 x 7 bits: at most 2^28 - 1, no overflow
-        this.size += (byte & 0x7F) * 2 ** (7 * this.varintBytes)
+        // 4 x 7 bits: at most 2^28 - 1, so the shift can't overflow. A shift,
+        // not `* 2 ** n`: `**` gives a heap number, which turns this field
+        // (and every record's offset after it) into a boxed double
+        this.size |= (byte & 0x7F) << (7 * this.varintBytes)
         this.varintBytes++
         if ((byte & 0x80) !== 0) {
           if (this.varintBytes === 4) {
