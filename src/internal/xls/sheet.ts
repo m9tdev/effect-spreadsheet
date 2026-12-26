@@ -858,22 +858,24 @@ const walkDetails = (context: SheetContext, walked: Walked, report: Effect.Effec
       if (record instanceof MalformedFile) return yield* Effect.fail(record)
       if (record instanceof Embedded) continue
       if (record.type === EOF) break
-      const { data } = record
+      // read in place, as most records here are neither of these: only a
+      // MERGECELLS, whose ranges are read in a loop, gets a view of its data
       if (record.type === DIMENSIONS) {
         // a cut DIMENSIONS is ignored, as is an empty one
         const biff8 = globals.biff8
-        const f = fields.fixed(data, biff8 ? DIMENSIONS_MIN_BIFF8 : DIMENSIONS_MIN_BIFF5)
+        const f = fields.fixedIn(record, biff8 ? DIMENSIONS_MIN_BIFF8 : DIMENSIONS_MIN_BIFF5)
         if (f === undefined) continue
         const [r1, r2, c1, c2] = biff8 ? [f.u32(0), f.u32(4), f.u16(8), f.u16(10)] : [f.u16(0), f.u16(2), f.u16(4), f.u16(6)]
         if (r2 > r1 && c2 > c1) layout.dimension({ firstRow: r1, firstColumn: c1, lastRow: r2 - 1, lastColumn: c2 - 1 })
       } else if (record.type === COLINFO) {
         const tooMany = layout.columnRecord()
         if (tooMany !== undefined) return yield* Effect.fail(tooMany)
-        const f = fields.fixed(data, COLINFO_MIN)
+        const f = fields.fixedIn(record, COLINFO_MIN)
         if (f === undefined) return yield* Effect.fail(malformed(part, "truncated COLINFO", record.offset))
         // the part at or past maxColumns is dropped, as in XLSX
         if ((f.u16(8) & 0x01) !== 0) layout.hideColumns(f.u16(0), f.u16(2))
       } else if (record.type === MERGECELLS) {
+        const data = record.data
         const f = fields.fixed(data, MERGECELLS_COUNT)
         if (f === undefined || MERGECELLS_COUNT + MERGE_SIZE * f.u16(0) > data.length) {
           return yield* Effect.fail(malformed(part, "truncated MERGECELLS", record.offset))
