@@ -5,7 +5,7 @@
  *
  * @internal
  */
-import { utf16 } from "../biff/cursor.ts"
+import { decodeWide } from "../biff/cursor.ts"
 import { ok, type StringRead, tooLongString, TRUNCATED } from "../binary/layout.ts"
 
 /** A count of 0xFFFFFFFF: the null string of an XLNullableWideString. */
@@ -29,7 +29,7 @@ export const readWideString = (data: Uint8Array, at: number, maxLength: number):
   const end = at + 4 + 2 * count
   if (end > data.length) return TRUNCATED
   if (count > maxLength) return tooLongString(count)
-  return ok(count === 0 ? "" : utf16.decode(data.subarray(at + 4, end)), end)
+  return ok(count === 0 ? "" : decodeWide(data.subarray(at + 4, end)), end)
 }
 
 /**
