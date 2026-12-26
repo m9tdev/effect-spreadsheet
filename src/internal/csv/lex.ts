@@ -113,12 +113,13 @@ export interface FieldSink {
 }
 
 /**
- * Lexes `s` from `from`, reporting to `sink` and keeping its place in
- * `state` for the next piece. Stops at the end of `s`, or as soon as the
- * sink returns false.
+ * Lexes `s` from `from` to `to` (exclusive; the end of `s` by default),
+ * reporting to `sink` and keeping its place in `state` for the next piece
+ * (which may be the rest of `s`). Stops at `to`, or as soon as the sink
+ * returns false.
  */
-export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink): void => {
-  const n = s.length
+export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink, to: number = s.length): void => {
+  const n = to
   let i = from
   // the state in locals while lexing (the hot loop), written back at the end
   let mode: Mode = state.mode
@@ -133,7 +134,8 @@ export const lexFields = (s: string, from: number, state: LexState, ends: FieldE
   while (i < n) {
     if (mode === Mode.Quoted) {
       const j = s.indexOf('"', i)
-      if (j < 0) {
+      // a quote past `to` is for a later call to lex
+      if (j < 0 || j >= n) {
         // i < n: the rest of the piece is in the field
         sink.text(s, i, n)
         i = n

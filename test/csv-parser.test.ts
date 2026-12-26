@@ -131,6 +131,84 @@ describe("csv parser: tokenizer states across pieces", () => {
   })
 })
 
+describe("csv parser: steps", () => {
+  const lines = (n: number) => "ab\n".repeat(n)
+
+  it("push parses only a first step of a big piece, and drain the rest in growing steps, to the rows feed gives", () => {
+    const text = lines(30_000)
+    const p = parser({ delimiter: "," })
+    const steps = [rowsOf(p.push(text, false)).length]
+    // progress: each drain parses at least one character of the backlog
+    while (p.backlogged) steps.push(rowsOf(p.drain()).length)
+    // the first step is a few hundred characters, the steps then grow
+    assert.isAtMost(steps[0]!, 100)
+    assert.isAtMost(steps.length, 12)
+    for (let k = 1; k < steps.length - 1; k++) assert.isAbove(steps[k]!, steps[k - 1]!)
+    assert.strictEqual(steps.reduce((a, b) => a + b, 0), 30_000)
+    // a later piece of 64 Ki characters is one step
+    assert.strictEqual(rowsOf(p.push(lines(21_000), false)).length, 21_000)
+    assert.isFalse(p.backlogged)
+    // the steps stop growing at a 64 KiB slice's characters: a bigger piece takes several
+    const big = lines(70_000)
+    const parts = [rowsOf(p.push(big, false)).length]
+    // progress: each drain parses at least one character of the backlog
+    while (p.backlogged) parts.push(rowsOf(p.drain()).length)
+    assert.strictEqual(parts.reduce((a, b) => a + b, 0), 70_000)
+    assert.isAtMost(Math.max(...parts), Math.ceil(65536 / 3))
+    // and feed gives the same rows in one go
+    assert.strictEqual(rowsOf(parser({ delimiter: "," }).feed(text, false)).length, 30_000)
+  })
+
+  it("error offsets count from the start of the input in every step", () => {
+    // `x` after the closing quote: in a later step of the first piece, and in a second piece
+    const head = lines(1000)
+    const fed = parser({ delimiter: ",", strict: true }).feed(head + '"a"x\n', true)
+    assert.strictEqual(rowsOf(fed).length, 1000)
+    const one = parser({ delimiter: ",", strict: true })
+    one.feed(head + '"a"x\n', true)
+    assert.strictEqual(one.error?._tag === "MalformedFile" && one.error.offset, 3003)
+    const two = parser({ delimiter: ",", strict: true })
+    assert.strictEqual(rowsOf(two.feed(head, false)).length, 1000)
+    assert.strictEqual(malformedOffset(two.feed('"a"x\n', true)), 3003)
+    // an unterminated quote at the end of a multi-step piece
+    const open = parser({ delimiter: ",", strict: true })
+    assert.strictEqual(rowsOf(open.feed(head + '"a', true)).length, 1000)
+    assert.strictEqual(open.error?._tag === "MalformedFile" && open.error.offset, 3002)
+  })
+})
+
+describe("csv parser: steps and errors", () => {
+  it("an error in a later step with no rows of its own: feed gives the rows before it, then the error", () => {
+    // the first step (256 characters) ends inside the long field, the error is in the next one
+    const alone = parser({ delimiter: ",", strict: true })
+    assert.strictEqual(malformedOffset(alone.feed(`${"x".repeat(300)},"a"x\n`, true)), 304)
+    const after = parser({ delimiter: ",", strict: true })
+    assert.strictEqual(rowsOf(after.feed(`${"ab\n".repeat(50)}${"x".repeat(200)},"a"x\n`, true)).length, 50)
+    assert.strictEqual(after.error?._tag === "MalformedFile" && after.error.offset, 354)
+  })
+
+  it("after an error in the middle of a piece nothing is backlogged, so a drain loop ends", () => {
+    const p = parser({ delimiter: ",", strict: true })
+    const r = p.push(`${"ab\n".repeat(50)}${"x".repeat(200)},"a"x\n${"ab\n".repeat(1000)}`, true)
+    assert.strictEqual(rowsOf(r).length, 50)
+    assert.isTrue(p.backlogged)
+    assert.strictEqual(malformedOffset(p.drain()), 354)
+    assert.isFalse(p.backlogged)
+  })
+
+  it("drain with nothing backlogged changes nothing: no rows while sniffing, none once done, the error after one", () => {
+    const sniffing = parser()
+    assert.deepStrictEqual(rowsOf(sniffing.push("a;b\n", false)), [])
+    assert.deepStrictEqual(rowsOf(sniffing.drain()), [])
+    // the input did not end: the next piece still comes in the same rows
+    assert.deepStrictEqual(aoa(rowsOf(sniffing.push("c;d\n", true))), [["a", "b"], ["c", "d"]])
+    assert.deepStrictEqual(rowsOf(sniffing.drain()), [])
+    const failed = parser({ delimiter: ",", strict: true })
+    errorOf(failed.push('"a"x', true))
+    assert.strictEqual(malformedOffset(failed.drain()), 3)
+  })
+})
+
 describe("csv parser: lifecycle", () => {
   it("a sep= line split across pieces sets the delimiter and is not a row", () => {
     const p = parser()

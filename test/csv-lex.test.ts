@@ -223,6 +223,31 @@ describe("csv lexer", () => {
       { numRuns: 2000 }
     )
   })
+
+  it("lexing one string in steps up to `to` gives the same fields, records and state as lexing it whole", () => {
+    // a step may end inside a quoted field whose closing quote comes later
+    const alphabet = fc.constantFrom("a", "é", "😀", ",", '"', '"', '""', "\r", "\n", "\r\n")
+    fc.assert(
+      fc.property(
+        fc.array(alphabet, { maxLength: 60 }).map((xs) => xs.join("")),
+        fc.array(fc.nat(), { maxLength: 8 }),
+        (text, cuts) => {
+          const points = [...new Set(cuts.map((c) => c % (text.length + 1)))].sort((a, b) => a - b)
+          const state = lexState()
+          const sink = new Recorder()
+          const ends = fieldEnds([0x2C])
+          let at = 0
+          // progress: one step end per iteration
+          for (const to of [...points, text.length]) {
+            lexFields(text, at, state, ends, sink, to)
+            at = to
+          }
+          assert.deepStrictEqual({ events: sink.events, state, open: sink.field }, lex([text]))
+        }
+      ),
+      { numRuns: 2000 }
+    )
+  })
 })
 
 describe("csv delimiter guess", () => {

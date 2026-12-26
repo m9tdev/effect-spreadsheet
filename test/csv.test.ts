@@ -694,6 +694,20 @@ describe("csv: streaming", () => {
       assert.strictEqual(sizes.reduce((a, b) => a + b, 0), 20_000)
     }))
 
+  it("the first rows of a large read come in small chunks, then one chunk per 64 KiB slice", async () => {
+    // a consumer gets the first rows a few at a time (see `CsvParser`), and
+    // later slices cost no extra pulls: ~2.7 MB is 42 slices
+    const line = "abcdefgh,ijklmnop,qrstuvwx\n"
+    const bytes = enc(line.repeat(100_000))
+    for (const delimiter of [undefined, ","]) {
+      const chunks = await Effect.runPromise(Stream.runCollect(Stream.chunks(Csv.rows(bytes, delimiter === undefined ? {} : { delimiter }))))
+      const sizes = Array.from(chunks).map((c) => c.length)
+      assert.strictEqual(sizes.reduce((a, b) => a + b, 0), 100_000)
+      assert.isAtMost(sizes[0]!, Math.ceil(256 / line.length) + 1)
+      assert.isAtMost(sizes.length, 42 + 10)
+    }
+  })
+
   it("the event loop runs while a large input is parsed", async () => {
     // ~2.7 MB = ~42 pieces of 64 KiB, with a yield before each; counted in
     // event-loop turns, which machine load doesn't change. The work per
@@ -862,4 +876,26 @@ describe("csv: workbook", () => {
       const viaReadCsv = yield* Spreadsheet.readCsv(enc("a"))
       assert.strictEqual(viaReadCsv.sheets[0]!.name, "Sheet1")
     }))
+})
+
+describe("csv: a piece parsed in steps", () => {
+  // the first steps are a few hundred characters and double, so their
+  // edges fall all over the first rows
+  const rows = Array.from({ length: 3000 }, (_, k) => [`${k}`, `q"${"x".repeat(k % 37)},\r\n${k}`, "é😀".repeat(k % 5) || "-"])
+  const quoted = (v: string) => `"${v.replaceAll('"', '""')}"`
+  const text = rows.map(([a, b, c]) => `${a},${quoted(b!)},${c}`).join("\r\n") + "\r\n"
+
+  it("rows cut at any step edge read as one: quoted fields with quotes, delimiters and CRLF, multibyte characters", async () => {
+    for (const delimiter of [undefined, ","]) {
+      const read = await csvAoa(enc(text), { inferTypes: false, ...(delimiter === undefined ? {} : { delimiter }) })
+      expect(read).toEqual(rows)
+    }
+  })
+
+  it("one quoted field longer than a step reads as one", async () => {
+    // within the first 64 KiB slice: its closing quote is in the text of
+    // the slice, past the steps the field starts in
+    const long = `a"${"b,\n".repeat(10_000)}`
+    expect(await csvAoa(enc(`x,${quoted(long)},y\nz\n`), { inferTypes: false, delimiter: "," })).toEqual([["x", long, "y"], ["z"]])
+  })
 })
