@@ -82,6 +82,28 @@ describe("biff12 records", () => {
     )
   })
 
+  it("decodes sizes of 1 to 4 bytes, at every byte-count boundary, up to the largest (2^28 - 1)", () => {
+    // sizes with a real body: the record comes out whole, and the next one starts right after it
+    for (const size of [0, 1, 127, 128, 129, 0x3FFF, 0x4000, 0x1FFFFF, 0x200000, 0x2ABCDE]) {
+      const header = [0x05, ...varint(size)]
+      const bytes = new Uint8Array(header.length + size + 2)
+      bytes.set(header)
+      if (size > 0) bytes[header.length + size - 1] = 0xEE
+      bytes.set([0x06, 0x00], header.length + size)
+      const records = splitAll(bytes, "t.bin", 2 ** 28 - 1)
+      expect(Array.isArray(records), `size ${size}`).toBe(true)
+      const [first, second] = records as Array<Biff12Record>
+      expect([first!.type, first!.end - first!.start, size > 0 ? first!.data[size - 1] : -1, second!.type, second!.offset], `size ${size}`)
+        .toEqual([5, size, size > 0 ? 0xEE : -1, 6, header.length + size])
+    }
+    // sizes too big to hold: the limit error carries the decoded size, before any body is held
+    for (const size of [0x0ABCDEF, 0x0FFFFFF, 0x1234567, 2 ** 28 - 1]) {
+      const bytes = new Uint8Array([0x05, ...varint(size)])
+      expect(varint(size).length).toBe(4)
+      expect(splitAll(bytes, "t.bin", size - 1), `size ${size}`).toMatchObject({ _tag: "LimitExceeded", limit: "maxRecordBytes", max: size - 1, actual: size })
+    }
+  })
+
   it("records kept past the next one keep their own type, offset and bytes, without a copy", () => {
     // chunk ends fall right after a header, right after a body, and inside a body
     const parts = [record(0x9C, [1, 2, 3]), record(0x0417, [4, 5]), record(0, []), record(5, [6, 7, 8, 9]), record(0x13, [10])]
