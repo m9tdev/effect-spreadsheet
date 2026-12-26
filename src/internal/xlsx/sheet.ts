@@ -30,6 +30,13 @@
  *   value is: `<is>` for an inline string (else its `<v>`), `<v>` for the
  *   others. Only a cell's first `<v>`, `<f>` and `<is>` count, and only its
  *   direct children: elements nested deeper (in an `<extLst>`) are skipped.
+ * - Cells of the usual shape (`<c r="B7" s="3" t="s"><v>12</v></c>`) are
+ *   read whole, in place (`CellScan`), when all of one lies within a
+ *   piece, short of its last few characters: decoded and added as the
+ *   rules would, without the tokenizer's events for them. Any other cell,
+ *   or one whose reading would fail or reach a limit, is read through the
+ *   rules, which give the error. The rows, errors and work are the same
+ *   either way.
  * - Nothing is sized by the declared `<dimension>`; cost follows the cells
  *   present. Limits: row and column indexes, rows and cells per sheet,
  *   string lengths, and the XML limits.
@@ -51,7 +58,8 @@ import { RowBuilder } from "../sheet/rows.ts"
 import { xmlDecoder } from "../xml/parse.ts"
 import * as Attr from "../xml/attributes.ts"
 import { type Opened, rulesHandler } from "../xml/rules.ts"
-import type { XmlAttributes, XmlHandler } from "../xml/tokenizer.ts"
+import type { ChildReader, ChildScope, XmlAttributes, XmlHandler } from "../xml/tokenizer.ts"
+import { CellScan } from "./cellScan.ts"
 import { malformed, NINE_DIGITS, RichString } from "./parts.ts"
 import { sheetRules } from "./sheetRules.ts"
 
@@ -70,6 +78,71 @@ const TEN_DIGITS = 9_999_999_999
 const DOUBLE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
 /** xsd:dateTime / date, with or without a zone (no zone: taken as UTC wall clock). */
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$/
+
+/** The cells the cell path may leave to the rules before it stops (see `SheetRows.wholeCellsLeft`). */
+const GIVE_UP = 64
+
+/** `piece[from, to)` as a shared string's index, if it is 1 to 9 digits (as `toCell` takes it then); else -1. */
+const digitsAt = (piece: string, from: number, to: number): number => {
+  if (to - from > 9) return -1
+  let index = 0
+  // progress: k increases up to to
+  for (let k = from; k < to; k++) {
+    const d = piece.charCodeAt(k) - 0x30
+    if (d < 0 || d > 9) return -1
+    index = index * 10 + d
+  }
+  return to > from ? index : -1
+}
+
+/** 10 to the power of each index, exact doubles. */
+const POWERS_OF_TEN = [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/** The most digits whose integer is exact in a double (below 2^53). */
+const EXACT_DIGITS = 15
+
+/**
+ * `piece[from, to)` as a number, if it is written as Excel usually writes
+ * one, `-?\d+(\.\d*)?([eE][+-]?\d+)?` (a number `DOUBLE` takes as it is):
+ * the value `Number` gives it. Else NaN.
+ *
+ * Without an exponent and with at most `EXACT_DIGITS` digits, the digits
+ * are an exact integer and the power of ten an exact double, so one
+ * division gives the correctly rounded value, as `Number` does; other
+ * numbers go through `Number`.
+ */
+const plainNumber = (piece: string, from: number, to: number): number => {
+  let k = from
+  const negative = piece.charCodeAt(k) === 0x2D
+  if (negative) k++
+  const digits = k
+  let mantissa = 0
+  // progress: k increases up to to
+  while (k < to && isDigit(piece.charCodeAt(k))) mantissa = mantissa * 10 + piece.charCodeAt(k++) - 0x30
+  if (k === digits) return NaN
+  const whole = k - digits
+  let fraction = 0
+  if (k < to && piece.charCodeAt(k) === 0x2E) {
+    const point = ++k
+    // progress: k increases up to to
+    while (k < to && isDigit(piece.charCodeAt(k))) mantissa = mantissa * 10 + piece.charCodeAt(k++) - 0x30
+    fraction = k - point
+  }
+  if (k === to) {
+    if (whole + fraction > EXACT_DIGITS) return Number(piece.slice(from, to))
+    const value = mantissa / POWERS_OF_TEN[fraction]!
+    return negative ? -value : value
+  }
+  if ((piece.charCodeAt(k) | 0x20) !== 0x65) return NaN
+  k++
+  if (k < to && (piece.charCodeAt(k) === 0x2B || piece.charCodeAt(k) === 0x2D)) k++
+  const exponent = k
+  // progress: k increases up to to
+  while (k < to && isDigit(piece.charCodeAt(k))) k++
+  return k === exponent || k !== to ? NaN : Number(piece.slice(from, to))
+}
+
+const isDigit = (c: number): boolean => c >= 0x30 && c <= 0x39
 
 interface PendingCell {
   column: number
@@ -102,6 +175,11 @@ export class SheetRows implements XmlHandler {
     return this.rows.take()
   }
 
+  /** How many cells the cell path read (see `readCell`), for tests. */
+  get cellsReadWhole(): number {
+    return this.wholeCellsRead
+  }
+
   /**
    * The open cell, if any. Only its first direct `<v>`, `<f>` and `<is>`
    * children give its value: the rules table skips the rest of it, and a
@@ -111,12 +189,32 @@ export class SheetRows implements XmlHandler {
   private readonly rich = new RichString()
 
   private readonly context: SheetContext
+  /** The cell read whole last (see `readCell`), and how many were (for tests that check the path is taken). */
+  private readonly scan = new CellScan()
+  private wholeCellsRead = 0
+  /**
+   * The cells the cell path left to the rules, and whether it is still
+   * offered the rows' cells: it stops, for the rest of the part, once it
+   * left more than `GIVE_UP` cells and more than it read. Leaving a cell
+   * costs a scan of part of it, so a part of cells it can't read costs
+   * hardly more than without it.
+   */
+  private wholeCellsLeft = 0
+  private wholeCells: boolean
+  /** The style the cell path looked up last, and its format (see `styleFormat`). */
+  private lastStyle = -1
+  private lastFormat: NumberFormat | undefined
 
   readonly open: XmlHandler["open"]
   readonly close: XmlHandler["close"]
 
-  constructor(context: SheetContext) {
+  /**
+   * `wholeCells` is for tests, which compare the cell path with the usual
+   * reading: off, every cell is read through the rules.
+   */
+  constructor(context: SheetContext, wholeCells = true) {
     this.context = context
+    this.wholeCells = wholeCells
     const part = context.part
     this.rows = new RowBuilder<At>(context.limits, {
       cellOutsideRow: "ignore",
@@ -125,7 +223,11 @@ export class SheetRows implements XmlHandler {
     })
     const handler = rulesHandler(sheetRules(part, {
       row: {
-        open: (attributes) => this.openRow(attributes),
+        open: (attributes, element) => {
+          const opened = this.openRow(attributes)
+          if (opened === undefined && this.wholeCells) element.readChildren(this.readCell)
+          return opened
+        },
         close: () => this.rows.closeRow()
       },
       cell: {
@@ -214,6 +316,85 @@ export class SheetRows implements XmlHandler {
     return undefined
   }
 
+  /**
+   * The cell path: a row's child read whole, in place (`CellScan`), when it
+   * is a cell of the usual shape; it is decoded and added as the rules
+   * would (`openCell`, `closeCell`), if that can't fail. Else -1, with
+   * nothing changed: the tokenizer and the rules read it, and give the
+   * error, if any.
+   */
+  private readonly readCell: ChildReader = (piece, at, scope) => {
+    if (!this.wholeCells) return -1
+    const scan = this.scan
+    const end = scan.read(piece, at, scope)
+    if (end >= 0) {
+      const rows = this.rows
+      const column = scan.column >= 0 ? scan.column : rows.nextColumn
+      const cell = this.wholeCell(piece, column, scope)
+      if (cell !== undefined && rows.addWhole(column, scan.row >= 0 ? scan.row : undefined, cell)) {
+        scope.tags = scan.tags
+        this.wholeCellsRead++
+        return end
+      }
+    }
+    if (++this.wholeCellsLeft > GIVE_UP && this.wholeCellsLeft > this.wholeCellsRead) this.wholeCells = false
+    return -1
+  }
+
+  /**
+   * The cell `scan` read, in `column`, as `toCell` decodes it; `undefined`
+   * where that is MalformedFile. A shared string's index and a number,
+   * as they are usually written, are decoded in place.
+   */
+  private wholeCell(piece: string, column: number, scope: ChildScope): Cell.Cell | undefined {
+    const scan = this.scan
+    const from = scan.valueFrom
+    const to = scan.valueTo
+    const type = scan.type
+    // (the <is> doesn't count for these types once there is a <v>)
+    if (from < to) {
+      if (type === "s") {
+        const index = digitsAt(piece, from, to)
+        const strings = this.context.strings
+        if (index >= 0 && strings !== undefined && index < strings.length) return Cell.text(column, strings[index]!, this.meta(scan.formula))
+      } else if (type === undefined || type === "n") {
+        const n = plainNumber(piece, from, to)
+        if (Number.isFinite(n)) return numberCell(column, n, this.styleFormat(scan.style), this.context.date1904, this.meta(scan.formula))
+      }
+    }
+    // (the readings above take digits, a sign, a point and an exponent
+    // only, which need no decoding; any other text is decoded here)
+    let value: string | undefined
+    if (from >= 0) {
+      value = scan.valueOf(piece, scope)
+      if (value === undefined) return undefined
+    }
+    const cell = this.toCell({
+      column,
+      type,
+      style: scan.style < 0 ? undefined : scan.style,
+      value,
+      formula: scan.formula,
+      inlineValue: scan.inline === undefined ? undefined : Attr.unescapeXstring(scan.inline)
+    })
+    return cell instanceof MalformedFile ? undefined : cell
+  }
+
+  /** The number format of style `style` (-1: none), the last one kept. */
+  private styleFormat(style: number): NumberFormat | undefined {
+    if (style < 0) return undefined
+    if (style !== this.lastStyle) {
+      this.lastStyle = style
+      this.lastFormat = this.context.styles.format(style)
+    }
+    return this.lastFormat
+  }
+
+  /** A cell's formula, as `toCell` gives it. */
+  private meta(formula: string | undefined): Cell.Meta | undefined {
+    return formula === undefined || formula === "" ? undefined : { formula: Attr.unescapeXstring(formula) }
+  }
+
   private closeCell(): SpreadsheetError | undefined {
     const pending = this.cell
     if (pending === undefined) return undefined
@@ -226,8 +407,7 @@ export class SheetRows implements XmlHandler {
   private toCell(pending: PendingCell): Cell.Cell | MalformedFile {
     const { column } = pending
     const part = this.context.part
-    const formulaText = pending.formula ?? ""
-    const meta: Cell.Meta | undefined = formulaText === "" ? undefined : { formula: Attr.unescapeXstring(formulaText) }
+    const meta = this.meta(pending.formula)
     // the type decides where the value is: <is> for an inline string (else
     // its <v>), <v> for every other type; a cell without `t` or `<v>` takes <is>
     if (pending.inlineValue !== undefined && (pending.type === "inlineStr" || (pending.type === undefined && pending.value === undefined))) {
