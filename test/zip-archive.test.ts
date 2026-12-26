@@ -1,12 +1,13 @@
+import { randomBytes } from "node:crypto"
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { Effect, Exit, Stream } from "effect"
 import * as Result from "effect/Result"
 import { describe, expect, it } from "vitest"
 import { WorkMeter } from "../src/internal/meter.ts"
-import { type Archive, inflateBudget, type LocatedEntry, open } from "../src/internal/zip/archive.ts"
+import { type Archive, inflateBudget, KEEP_ENTRY_BYTES, KEEP_RATIO, KEEP_TOTAL_BYTES, type LocatedEntry, open } from "../src/internal/zip/archive.ts"
 import { crc32, CRC32_START, crc32Final, crc32Update } from "../src/internal/zip/crc32.ts"
 import { readDirectory, type ZipEntry } from "../src/internal/zip/directory.ts"
-import type { Inflater, InflateRaw } from "../src/internal/zip/inflate.ts"
+import { type Inflater, type InflateRaw, inflateRawWeb } from "../src/internal/zip/inflate.ts"
 import { SLICE_BYTES } from "../src/internal/bytes.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import { type Counter, counter } from "./helpers/meter.ts"
@@ -29,7 +30,11 @@ const openOk = (bytes: Uint8Array, l = limits, inflate?: InflateRaw): Opened => 
   if (Result.isFailure(opened)) throw new Error(`open failed: ${opened.failure._tag} ${(opened.failure as { reason?: string }).reason}`)
   const archive = opened.success
   const inflated = counter("bytes")
-  return { ...archive, read: (entry, reader, l) => Stream.provideService(archive.read(entry, reader, l), WorkMeter, inflated), inflated }
+  return {
+    ...archive,
+    read: (entry, reader, l, keep) => Stream.provideService(archive.read(entry, reader, l, keep), WorkMeter, inflated),
+    inflated
+  }
 }
 
 const readAllExit = (archive: Archive, name: string) =>
@@ -625,5 +630,180 @@ describe("zip archive: the CRC-32 is checked until one read matches it", () => {
     output = enc("abd")
     const changed = await readAllExit(archive, "a.xml")
     expect(Exit.isSuccess(changed) && new TextDecoder().decode(changed.value)).toBe("abd")
+  })
+})
+
+describe("zip archive: kept entries", () => {
+  /** The web inflater, counting the entries it is started on, by their first compressed byte's offset. */
+  const counting = () => {
+    const started: Array<number> = []
+    const inflate: InflateRaw = (compressed) => {
+      started.push(compressed.byteOffset)
+      return inflateRawWeb(compressed)
+    }
+    return { inflate, started }
+  }
+  const keptRead = (archive: Archive, entry: LocatedEntry, reader = "test", l?: SpreadsheetLimits.Limits) =>
+    Effect.runPromise(Effect.exit(Effect.map(Stream.runCollect(archive.read(entry, reader, l, true)), (chunks) => concat(Array.from(chunks)))))
+  const bytesOf = (exit: Exit.Exit<Uint8Array, unknown>) => Exit.isSuccess(exit) ? Buffer.from(exit.value) : undefined
+
+  it("a small deflated entry a keep read went through is not inflated again, by any reader, and reads the same", async () => {
+    const data = pseudoRandom(20_000, 3)
+    const zip = await buildZip([{ name: "a.xml", data }])
+    expect(KEEP_RATIO * zip.length).toBeGreaterThanOrEqual(data.length)
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    const entry = archive.find("a.xml")!
+    for (const reader of ["a", "a", "b"]) expect(bytesOf(await keptRead(archive, entry, reader))?.equals(data), reader).toBe(true)
+    // a read without keep still uses the kept bytes
+    expect(bytesOf(await readAllExit(archive, "a.xml"))?.equals(data)).toBe(true)
+    expect(started.length).toBe(1)
+    // every read counts its bytes on the work meter
+    expect(archive.inflated.total()).toBe(4 * data.length)
+  })
+
+  it("reads without keep keep nothing", async () => {
+    const zip = await buildZip([{ name: "a.xml", data: enc("abc") }])
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    for (let i = 0; i < 3; i++) expect(Exit.isSuccess(await readAllExit(archive, "a.xml"))).toBe(true)
+    expect(started.length).toBe(3)
+  })
+
+  it("an entry over KEEP_ENTRY_BYTES is inflated on every read", async () => {
+    const zip = await buildZip([
+      { name: "big.bin", data: pseudoRandom(KEEP_ENTRY_BYTES + 1, 4) },
+      { name: "edge.bin", data: pseudoRandom(KEEP_ENTRY_BYTES, 5) }
+    ])
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    for (let i = 0; i < 2; i++) {
+      expect(Exit.isSuccess(await keptRead(archive, archive.find("big.bin")!))).toBe(true)
+      expect(Exit.isSuccess(await keptRead(archive, archive.find("edge.bin")!))).toBe(true)
+    }
+    expect(started.length).toBe(3)
+  })
+
+  it("an archive keeps at most KEEP_TOTAL_BYTES; entries past that are inflated on every read", async () => {
+    const count = KEEP_TOTAL_BYTES / KEEP_ENTRY_BYTES
+    const entries = Array.from({ length: count + 1 }, (_, i) => ({ name: `e${i}.bin`, data: pseudoRandom(KEEP_ENTRY_BYTES, i + 10) }))
+    const zip = await buildZip(entries)
+    expect(KEEP_RATIO * zip.length).toBeGreaterThanOrEqual(KEEP_TOTAL_BYTES)
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    for (let round = 0; round < 2; round++) {
+      for (const { name, data } of entries) expect(bytesOf(await keptRead(archive, archive.find(name)!))?.equals(data), name).toBe(true)
+    }
+    // all inflated once, and the one that didn't fit once more
+    expect(started.length).toBe(count + 2)
+  })
+
+  it("two keep reads of one entry at once keep it once, and count it once", async () => {
+    const count = KEEP_TOTAL_BYTES / KEEP_ENTRY_BYTES
+    const entries = Array.from({ length: count }, (_, i) => ({ name: `e${i}.bin`, data: new Uint8Array(randomBytes(KEEP_ENTRY_BYTES)) }))
+    const zip = await buildZip(entries)
+    expect(KEEP_RATIO * zip.length).toBeGreaterThanOrEqual(KEEP_TOTAL_BYTES)
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    const first = archive.find("e0.bin")!
+    const both = await Effect.runPromise(Effect.all([keptRead(archive, first), keptRead(archive, first)].map((p) => Effect.promise(() => p)), { concurrency: 2 }))
+    expect(both.map((exit) => bytesOf(exit)?.equals(entries[0]!.data))).toEqual([true, true])
+    // every entry still fits: the first one counted once
+    for (let round = 0; round < 2; round++) {
+      for (const { name, data } of entries) expect(bytesOf(await keptRead(archive, archive.find(name)!))?.equals(data), name).toBe(true)
+    }
+    expect(started.length).toBe(count + 1)
+  })
+
+  it("an archive keeps at most KEEP_RATIO times its own size", async () => {
+    const zeros = new Uint8Array(4096)
+    const zip = await buildZip([
+      { name: "a.bin", data: zeros },
+      { name: "b.bin", data: zeros },
+      { name: "pad.bin", data: pseudoRandom(500, 2), method: "store" }
+    ])
+    // room for one of the two entries, not both
+    expect(KEEP_RATIO * zip.length).toBeGreaterThanOrEqual(zeros.length)
+    expect(KEEP_RATIO * zip.length).toBeLessThan(2 * zeros.length)
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    for (let round = 0; round < 2; round++) {
+      for (const name of ["a.bin", "b.bin"]) expect(bytesOf(await keptRead(archive, archive.find(name)!))?.equals(zeros), name).toBe(true)
+    }
+    expect(started.length).toBe(3)
+  })
+
+  it("a read that fails, or is stopped early, keeps nothing", async () => {
+    const zip = await buildZip([
+      { name: "crc.xml", data: enc("abc"), crc32: 12345 },
+      { name: "a.bin", data: pseudoRandom(3 * 16 * 1024, 6) }
+    ])
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    const crc = archive.find("crc.xml")!
+    for (let i = 0; i < 2; i++) expect(failureOf(await keptRead(archive, crc))).toMatchObject({ reason: "CRC-32 mismatch" })
+    const entry = archive.find("a.bin")!
+    const first = await Effect.runPromise(Stream.runCollect(Stream.take(archive.read(entry, "test", undefined, true), 1)))
+    expect(Array.from(first).length).toBe(1)
+    expect(Exit.isSuccess(await keptRead(archive, entry))).toBe(true)
+    expect(started.length).toBe(4)
+  })
+
+  it("a kept chunk that is a view of a larger buffer is copied; a whole buffer is kept as it is", async () => {
+    const data = pseudoRandom(100, 11)
+    const zip = await buildZip([{ name: "a.bin", data }])
+    for (const view of [true, false]) {
+      const whole = view ? new Uint8Array(1024 * 1024) : data.slice()
+      if (view) whole.set(data)
+      const chunk = view ? whole.subarray(0, data.length) : whole
+      const oneChunk: InflateRaw = () => {
+        let given = false
+        return {
+          next: async () => {
+            if (given) return undefined
+            given = true
+            return chunk
+          },
+          cancel: () => {}
+        }
+      }
+      const archive = openOk(zip, limits, oneChunk)
+      const entry = archive.find("a.bin")!
+      expect(Exit.isSuccess(await keptRead(archive, entry))).toBe(true)
+      const again = Array.from(await Effect.runPromise(Stream.runCollect(archive.read(entry, "test"))))
+      expect(Buffer.from(concat(again)).equals(data)).toBe(true)
+      // the bytes handed out again are those kept: a copy of just the view, or the chunk itself
+      expect(again.map((slice) => slice.buffer === whole.buffer), `view: ${view}`).toEqual([!view])
+      expect(again[0]!.buffer.byteLength).toBe(data.length)
+    }
+  })
+
+  it("kept bytes still count against the budget of each reader", async () => {
+    const data = pseudoRandom(4000, 8)
+    const zip = await buildZip([{ name: "a.bin", data }])
+    expect(KEEP_RATIO * zip.length).toBeGreaterThanOrEqual(data.length)
+    const { inflate, started } = counting()
+    const archive = openOk(zip, limits, inflate)
+    const entry = archive.find("a.bin")!
+    expect(Exit.isSuccess(await keptRead(archive, entry, "a"))).toBe(true)
+    const tight = { ...limits, inflateFloorBytes: data.length + 10, maxInflateRatio: 0 }
+    // reader a re-reads what it was charged for; reader b pays again and goes over
+    expect(Exit.isSuccess(await keptRead(archive, entry, "a", tight))).toBe(true)
+    expect(failureOf(await keptRead(archive, entry, "b", tight))).toMatchObject({ _tag: "LimitExceeded", limit: "maxInflateRatio" })
+    // the later reads were of the kept bytes
+    expect(started.length).toBe(1)
+  })
+
+  it("a kept entry is read one slice of at most SLICE_BYTES per pull, each after a yield", async () => {
+    const data = pseudoRandom(KEEP_ENTRY_BYTES, 9)
+    const zip = await buildZip([{ name: "a.bin", data }])
+    const archive = openOk(zip)
+    const entry = archive.find("a.bin")!
+    expect(Exit.isSuccess(await keptRead(archive, entry))).toBe(true)
+    const run = await countYields(() => Effect.runPromise(Stream.runCollect(Stream.chunks(archive.read(entry, "test", undefined, true)))))
+    const pulls = Array.from(run.value)
+    expect(pulls.every((pull) => pull.length === 1 && pull[0]!.length > 0 && pull[0]!.length <= SLICE_BYTES)).toBe(true)
+    expect(Buffer.from(concat(pulls.map((pull) => pull[0]!))).equals(data)).toBe(true)
+    expect(run.yields).toBeGreaterThanOrEqual(pulls.length)
   })
 })

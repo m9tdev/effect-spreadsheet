@@ -415,3 +415,42 @@ describe("package: the shared strings are read with the first rows", () => {
     })
   }
 })
+
+describe("package: a small sheet part is inflated once for all its reads", () => {
+  /** Runs `body` with every DecompressionStream made counted; the global is restored after. */
+  const countingStreams = async <A>(body: () => Promise<A>): Promise<{ value: A; streams: number }> => {
+    const Original = globalThis.DecompressionStream
+    let streams = 0
+    globalThis.DecompressionStream = class extends Original {
+      constructor(format: CompressionFormat) {
+        super(format)
+        streams++
+      }
+    }
+    try {
+      return { value: await body(), streams }
+    } finally {
+      globalThis.DecompressionStream = Original
+    }
+  }
+  const book = (format: "xlsx" | "xlsb") =>
+    format === "xlsx"
+      ? xlsx({ sheets: [{ name: "A", data: `<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>` }] })
+      : xlsb({ sheets: [{ name: "A", part: B.sheetBin([B.rowHdr(0), B.rk(0, B.rkInt(1)), B.rk(1, B.rkInt(2))]) }] })
+  const readBook = (format: "xlsx" | "xlsb", bytes: Uint8Array) => (format === "xlsx" ? Xlsx.read(bytes) : Xlsb.read(bytes))
+  const values = (wb: Workbook.Workbook) => Effect.map(Stream.runCollect(Workbook.rows(wb, 0)), (rows) => toAoa(Array.from(rows)))
+
+  for (const format of ["xlsx", "xlsb"] as const) {
+    it(`${format}: details, rows and rows again inflate the sheet part once, and read the same rows`, async () => {
+      const wb = await Effect.runPromise(readBook(format, await book(format)))
+      const { value, streams } = await countingStreams(() =>
+        Effect.runPromise(Effect.gen(function*() {
+          yield* Workbook.sheetDetails(wb, 0)
+          return [yield* values(wb), yield* values(wb)]
+        }))
+      )
+      expect(value).toEqual([[[1, 2]], [[1, 2]]])
+      expect(streams).toBe(1)
+    })
+  }
+})

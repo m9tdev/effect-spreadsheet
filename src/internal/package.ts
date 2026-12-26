@@ -166,14 +166,14 @@ export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntr
             _tag: "Cells",
             rows: (effective) =>
               Stream.unwrap(Effect.map(strings, (strings) =>
-                f.rows(archive.read(entry, reader, effective), {
+                f.rows(archive.read(entry, reader, effective, true), {
                   part: entry.name,
                   strings,
                   styles,
                   date1904: workbook.date1904,
                   limits: effective
                 }))),
-            details: (effective) => f.details(archive.read(entry, reader, effective), entry.name, effective)
+            details: (effective) => f.details(archive.read(entry, reader, effective, true), entry.name, effective)
           }
         }
       }

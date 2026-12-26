@@ -24,6 +24,13 @@
  *   change while it is open), while sizes and limits are still checked on
  *   every read. A read that fails, or is stopped early, checks nothing for
  *   later reads. Decompression only runs as far as the stream is read.
+ * - A read may ask for the entry to be kept (`keep`): a deflated entry of
+ *   at most `KEEP_ENTRY_BYTES` that such a read inflates to its end, with
+ *   its size and CRC-32 right, keeps its inflated bytes. An archive keeps
+ *   at most `KEEP_RATIO` times its own size, and never over
+ *   `KEEP_TOTAL_BYTES`, all entries together. Later reads of a kept entry
+ *   hand out those bytes without inflating it again; they count against
+ *   the limits, the budget and the work meter as any read does.
  * - A read emits one slice of at most `SLICE_BYTES` per pull, after a
  *   yield to the event loop, whatever size the decompressor's output
  *   comes in: the readers of an entry's bytes do no slicing or yielding of
@@ -51,6 +58,15 @@ import { type InflateRaw, inflateRawWeb } from "./inflate.ts"
 /** The archive-wide inflate budget for an archive of `archiveBytes` bytes. */
 export const inflateBudget = (archiveBytes: number, limits: Limits): number =>
   Math.min(limits.maxDecompressedBytes, Math.max(limits.inflateFloorBytes, limits.maxInflateRatio * archiveBytes))
+
+/** The largest entry whose inflated bytes a `keep` read keeps. */
+export const KEEP_ENTRY_BYTES = SLICE_BYTES
+
+/** The most inflated bytes an archive keeps for `keep` reads, all entries together. */
+export const KEEP_TOTAL_BYTES = 1024 * 1024
+
+/** The most inflated bytes an archive keeps for `keep` reads, as a multiple of its own size. */
+export const KEEP_RATIO = 8
 
 const LOCAL = 0x04034b50
 const STORED = 0
@@ -94,9 +110,16 @@ export interface Archive {
    * change between reads, since the CRC-32 is checked only until one read
    * has matched it. `reader` is who reads it
    * (see `ReaderKey`); `limits` (default: the archive's) set this read's
-   * inflate budget.
+   * inflate budget. With `keep`, a small deflated entry this read inflates
+   * to its end keeps its bytes, so later reads don't inflate it again (see
+   * the module doc): for parts that are likely read more than once.
    */
-  readonly read: (entry: LocatedEntry, reader: ReaderKey, limits?: Limits) => Stream.Stream<Uint8Array, SpreadsheetError>
+  readonly read: (
+    entry: LocatedEntry,
+    reader: ReaderKey,
+    limits?: Limits,
+    keep?: boolean
+  ) => Stream.Stream<Uint8Array, SpreadsheetError>
 }
 
 const malformed = (reason: string, part?: string, offset?: number) =>
@@ -198,6 +221,10 @@ const locate = (bytes: Uint8Array, directory: Directory): Result.Result<Readonly
   }
   return Result.succeed(located)
 }
+
+/** `chunk`, or a copy of it if it is a view of a larger buffer (so keeping it would keep the rest too). */
+const owned = (chunk: Uint8Array): Uint8Array =>
+  chunk.byteOffset === 0 && chunk.buffer.byteLength === chunk.length ? chunk : chunk.slice()
 
 /** Opens an archive. `inflate` is replaceable for other inflate implementations (and tests). */
 export const open = (
@@ -311,7 +338,17 @@ const archive = (
     return undefined
   }
 
-  const read = (entry: LocatedEntry, reader: ReaderKey, readLimits: Limits = limits): Stream.Stream<Uint8Array, SpreadsheetError> => {
+  /** The inflated bytes of entries a `keep` read went through to the end, and their total size. */
+  const kept = new Map<LocatedEntry, ReadonlyArray<Uint8Array>>()
+  let keptBytes = 0
+  const keepBudget = Math.min(KEEP_TOTAL_BYTES, KEEP_RATIO * bytes.length)
+
+  const read = (
+    entry: LocatedEntry,
+    reader: ReaderKey,
+    readLimits: Limits = limits,
+    keep = false
+  ): Stream.Stream<Uint8Array, SpreadsheetError> => {
     const kind = entry.kind
     if (typeof kind === "object") {
       return Stream.fail(new UnsupportedFormat({ format: "zip", reason: `compression method ${kind.unsupported} in ${entry.name}` }))
@@ -323,7 +360,7 @@ const archive = (
         return Stream.fail(malformed("stored entry with different compressed and uncompressed sizes", entry.name))
       case "stored":
       case "deflate":
-        return readData(entry, kind, reader, readLimits)
+        return readData(entry, kind, reader, readLimits, keep)
       default:
         return absurd(kind)
     }
@@ -334,9 +371,9 @@ const archive = (
     entry: LocatedEntry,
     kind: "stored" | "deflate",
     reader: ReaderKey,
-    readLimits: Limits
+    readLimits: Limits,
+    keep: boolean
   ): Stream.Stream<Uint8Array, SpreadsheetError> => {
-    const data = bytes.subarray(entry.data.start, entry.data.end)
     const marks = marksOf(reader)
     return Stream.fromChannel(Channel.fromTransform((_, scope: Scope.Scope) =>
       Effect.gen(function*() {
@@ -345,7 +382,17 @@ const archive = (
         const checkCrc = !checked.has(entry)
         let crc = CRC32_START
         let done = false
-        const inflater = kind === "deflate" ? inflate(data) : undefined
+        const data = bytes.subarray(entry.data.start, entry.data.end)
+        // the kept chunks of an entry (only ever a checked one) are handed out in place of inflating it
+        const keptChunks = kind === "deflate" ? kept.get(entry) : undefined
+        let keptAt = 0
+        const inflater = kind === "deflate" && keptChunks === undefined ? inflate(data) : undefined
+        /** The chunks this read inflated, while they may still be kept. */
+        let keeping: Array<Uint8Array> | undefined =
+          keep && inflater !== undefined && entry.uncompressedSize <= KEEP_ENTRY_BYTES &&
+            keptBytes + entry.uncompressedSize <= keepBudget
+            ? []
+            : undefined
         if (inflater !== undefined) yield* Scope.addFinalizer(scope, Effect.sync(() => inflater.cancel()))
         let storedAt = 0
         // the work meter counts every output byte, re-reads included
@@ -356,8 +403,8 @@ const archive = (
         const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Uint8Array>, SpreadsheetError> = Effect.gen(function*() {
           // progress: each iteration emits a non-empty slice of the piece
           // (pieceAt grows), ends, or takes one more piece: a stored slice
-          // (storedAt grows) or a chunk from the decompressor (which
-          // consumes input)
+          // (storedAt grows), a kept chunk (keptAt grows) or a chunk from
+          // the decompressor (which consumes input)
           while (true) {
             if (pieceAt < piece.length) {
               yield* yieldNow
@@ -367,7 +414,9 @@ const archive = (
             }
             if (done) return yield* Cause.done()
             let chunk: Uint8Array | undefined
-            if (inflater === undefined) {
+            if (keptChunks !== undefined) {
+              chunk = keptChunks[keptAt++]
+            } else if (inflater === undefined) {
               if (storedAt < data.length) {
                 chunk = data.subarray(storedAt, Math.min(data.length, storedAt + SLICE_BYTES))
                 storedAt += chunk.length
@@ -384,6 +433,12 @@ const archive = (
               inflater?.cancel()
               const error = finish(entry, size, checkCrc ? crc32Final(crc) : undefined)
               if (error !== undefined) return yield* Effect.fail(error)
+              // another read may have kept it meanwhile, or filled the archive's share
+              if (keeping !== undefined && !kept.has(entry) && keptBytes + size <= keepBudget) {
+                kept.set(entry, keeping)
+                keptBytes += size
+              }
+              keeping = undefined
               continue // done: the next iteration ends the stream
             }
             if (chunk.length === 0) continue // the decompressor advanced its input
@@ -396,6 +451,7 @@ const archive = (
               return yield* Effect.fail(error)
             }
             if (checkCrc) crc = crc32Update(crc, chunk)
+            keeping?.push(owned(chunk))
             piece = chunk
             pieceAt = 0
           }
