@@ -124,6 +124,40 @@ describe("xml tokenizer: documents", () => {
     expect(events).toEqual([["open", "a", [["x", "1>2"], ["y", "<b>"]]], ["close", "a"]])
   })
 
+  it("decodes each value with a reference or a CR, next to plain ones, in a piece after one whose last reference or CR comes later", () => {
+    const first = `<r a="plain" b="x&amp;y" c="z"><t>plain text</t><t>p\r\nq</t><t>${"x".repeat(40)}&amp;</t><t>ab`
+    const second = `c&amp;d</t><t>&lt;</t><u v="&quot;" w="plain"/><t>a\rb</t></r>`
+    const expected: Array<Event> = [
+      ["open", "r", [["a", "plain"], ["b", "x&y"], ["c", "z"]]],
+      ["open", "t", []],
+      ["text", "plain text"],
+      ["close", "t"],
+      ["open", "t", []],
+      ["text", "p\nq"],
+      ["close", "t"],
+      ["open", "t", []],
+      ["text", `${"x".repeat(40)}&`],
+      ["close", "t"],
+      ["open", "t", []],
+      ["text", "abc&d"],
+      ["close", "t"],
+      ["open", "t", []],
+      ["text", "<"],
+      ["close", "t"],
+      ["open", "u", [["v", "\""], ["w", "plain"]]],
+      ["close", "u"],
+      ["open", "t", []],
+      ["text", "a\nb"],
+      ["close", "t"],
+      ["close", "r"]
+    ]
+    for (const pieces of [[first, second], [first + second], [...(first + second)]]) {
+      const { events, error } = tokenize(pieces)
+      expect(error).toBeUndefined()
+      expect(events, JSON.stringify(pieces.slice(0, 2))).toEqual(expected)
+    }
+  })
+
   it("any splitting of the input gives the same events, with work linear in the input", () => {
     fc.assert(
       fc.property(fc.array(fc.nat(SHEET.length), { maxLength: 40 }), (cuts) => {
