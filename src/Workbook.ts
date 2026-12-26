@@ -290,7 +290,11 @@ export const rows = (
  * A sheet's hidden columns, merged ranges and declared dimension, read in
  * one bounded pass over the sheet (cell data is skipped, not collected).
  * For formats without them (CSV) all are empty. Uses the workbook's
- * limits, with `options.limits` on top.
+ * limits, with `options.limits` on top. In XLSX and XLSB, a rows read
+ * that went through the whole sheet without an error keeps its layout (up
+ * to 4096 elements a sheet, 65 536 a workbook), and a later call with the
+ * same limits gives that instead of reading the sheet again: the same
+ * result, at almost no cost.
  *
  * @since 0.1.0
  * @category getters

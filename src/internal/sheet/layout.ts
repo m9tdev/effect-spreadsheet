@@ -75,3 +75,56 @@ export class LayoutBuilder {
     }
   }
 }
+
+/**
+ * The most layout elements a rows pass keeps for a later details call
+ * (`LayoutTap`): column records, merges and dimensions, counted together.
+ */
+export const KEPT_LAYOUT_ELEMENTS = 4096
+
+/**
+ * What a rows pass kept of a sheet's layout: the builder that got the
+ * details pass's calls (its `result` is what a details pass would give,
+ * made when details are asked for), and the elements it took.
+ */
+export interface KeptLayout {
+  readonly builder: LayoutBuilder
+  readonly elements: number
+}
+
+/**
+ * A sheet's layout, collected while a rows pass reads its part, so a later
+ * details call with the same limits needn't read the part again.
+ *
+ * The rows pass hands each layout element it meets to `element`, with the
+ * details pass's own code for it (the same function, over the same element,
+ * into `layout`, a `LayoutBuilder` with the rows pass's limits). So the
+ * builder gets the calls a details pass would make, in document order. The
+ * tap gives up, and keeps nothing, at the first element whose code fails:
+ * the details pass would stop with that error there, so details read the
+ * part again and fail on their own. It gives up as well past
+ * `KEPT_LAYOUT_ELEMENTS` elements, so it holds at most that many spans and
+ * merges, plus one dimension. Its `result` counts only when the rows pass
+ * read the whole part without an error (see package.ts).
+ */
+export class LayoutTap {
+  readonly layout: LayoutBuilder
+  private elements = 0
+  private keeping = true
+
+  constructor(limits: Limits) {
+    this.layout = new LayoutBuilder(limits)
+  }
+
+  /** One layout element, `input`: `read` is the details pass's code for it, run into `layout`. */
+  element<A>(read: (input: A) => SpreadsheetError | undefined, input: A): undefined {
+    if (!this.keeping) return undefined
+    if (++this.elements > KEPT_LAYOUT_ELEMENTS || read(input) !== undefined) this.keeping = false
+    return undefined
+  }
+
+  /** What was kept: the builder and the elements met, or undefined if the tap gave up. The builder gets no more calls. */
+  result(): KeptLayout | undefined {
+    return this.keeping ? { builder: this.layout, elements: this.elements } : undefined
+  }
+}

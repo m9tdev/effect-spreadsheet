@@ -46,7 +46,7 @@ import { readRichStr, readWideString } from "../biff12/fields.ts"
 import { type Biff12Record, readRecords, recordDecoder } from "../biff12/records.ts"
 import { decoded, step } from "../decode.ts"
 import { type CellStyles, numberCell } from "../numFmt.ts"
-import { LayoutBuilder } from "../sheet/layout.ts"
+import { type KeptLayout, LayoutBuilder, LayoutTap } from "../sheet/layout.ts"
 import { RowBuilder } from "../sheet/rows.ts"
 import { malformed, stringError } from "./workbook.ts"
 
@@ -210,9 +210,15 @@ export class SheetRows implements CellSink {
   readonly context: SheetContext
   private readonly reader = new FixedReader()
 
-  constructor(context: SheetContext) {
+  /** The tap that gets the layout records, and the details pass's code for them (see `sheetRows`). */
+  private readonly tap: LayoutTap | undefined
+  private readonly layoutRecord: ((record: Biff12Record) => SpreadsheetError | undefined) | undefined
+
+  constructor(context: SheetContext, tap?: LayoutTap) {
     this.context = context
     const part = context.part
+    this.tap = tap
+    this.layoutRecord = tap === undefined ? undefined : layoutRecords(part, tap.layout)
     this.rows = new RowBuilder<Biff12Record>(context.limits, {
       cellOutsideRow: (record) => malformed(`cell record 0x${record.type.toString(16)} outside a row`, part, record.offset),
       malformed: (reason, record) => malformed(reason, part, record.offset),
@@ -235,7 +241,11 @@ export class SheetRows implements CellSink {
     if (type === BRT_ROW_HDR) return this.openRow(record)
     if (type === BRT_END_SHEET_DATA) return this.rows.closeRow()
     const kind = cellKindOf(type)
-    return kind === undefined ? undefined : this.cell(record, kind)
+    if (kind !== undefined) return this.cell(record, kind)
+    // a layout record: the tap's, read by the details pass's code; its error is the tap's, not the rows'
+    const layoutRecord = this.layoutRecord
+    if (layoutRecord !== undefined && isLayout(type)) this.tap!.element(layoutRecord, record)
+    return undefined
   }
 
   /** The end of the part: the open row, if any, is complete (MalformedFile if a future-record block is still open). */
@@ -292,14 +302,18 @@ export class SheetRows implements CellSink {
 
 /**
  * Rows of a worksheet part, given its byte stream. Re-runnable when the
- * input is. The records of each slice go to the work meter.
+ * input is. The records of each slice go to the work meter. `keep`, when
+ * given, gets the sheet's layout (`LayoutTap`) once a run has read the
+ * whole part without an error, unless the tap gave up.
  */
 export const sheetRows = (
   bytes: Stream.Stream<Uint8Array, SpreadsheetError>,
-  context: SheetContext
+  context: SheetContext,
+  keep?: (layout: KeptLayout) => void
 ): Stream.Stream<Row, SpreadsheetError> =>
   decoded(bytes, (meter) => {
-    const rows = new SheetRows(context)
+    const tap = keep === undefined ? undefined : new LayoutTap(context.limits)
+    const rows = new SheetRows(context, tap)
     const records = recordDecoder(rows.handle, context.limits, context.part, meter)
     return {
       feed: (piece) => {
@@ -308,6 +322,8 @@ export const sheetRows = (
       },
       end: () => {
         const error = records.end().error ?? rows.end()
+        const kept = error === undefined ? tap?.result() : undefined
+        if (kept !== undefined) keep!(kept)
         return step(rows.take(), error)
       }
     }
@@ -325,6 +341,43 @@ const range = (reader: FixedReader, data: Uint8Array): Range | undefined => {
   return { firstRow, firstColumn, lastRow, lastColumn }
 }
 
+/** Whether a record of the sheet itself (outside future-record blocks) is one of its layout. */
+const isLayout = (type: number): boolean => type === BRT_WS_DIM || type === BRT_COL_INFO || type === BRT_MERGE_CELL
+
+/**
+ * The details pass's code for the layout records of worksheet `part`
+ * (BrtWsDim, BrtColInfo, BrtMergeCell), collecting into `layout`; other
+ * records are left alone. A rows pass runs the same code over the same
+ * records (`LayoutTap`), so what it keeps is what the details pass gives.
+ */
+const layoutRecords = (part: string, layout: LayoutBuilder) => {
+  const reader = new FixedReader()
+  return (record: Biff12Record): SpreadsheetError | undefined => {
+    switch (record.type) {
+      case BRT_WS_DIM: {
+        const r = range(reader, record.data)
+        if (r !== undefined) layout.dimension(r)
+        return undefined
+      }
+      case BRT_COL_INFO: {
+        const counted = layout.columnRecord()
+        if (counted !== undefined) return counted
+        const f = reader.fixed(record.data, COL_INFO_MIN)
+        if (f === undefined) return malformed("truncated column info", part, record.offset)
+        if ((f.u16(16) & 0x01) !== 0) layout.hideColumns(f.u32(0), f.u32(4))
+        return undefined
+      }
+      case BRT_MERGE_CELL: {
+        const r = range(reader, record.data)
+        if (r === undefined) return malformed("bad merge range", part, record.offset)
+        return layout.merge(r)
+      }
+      default:
+        return undefined
+    }
+  }
+}
+
 /**
  * Hidden columns (BrtColInfo), merged ranges (BrtMergeCell) and the
  * declared dimension (BrtWsDim) of a worksheet part, in one pass over its
@@ -339,32 +392,8 @@ export const sheetDetails = (
   Effect.suspend(() => {
     const layout = new LayoutBuilder(limits)
     const scope = new Scope()
-    const reader = new FixedReader()
-    const handle = (record: Biff12Record): SpreadsheetError | undefined => {
-      if (!scope.step(record)) return undefined
-      switch (record.type) {
-        case BRT_WS_DIM: {
-          const r = range(reader, record.data)
-          if (r !== undefined) layout.dimension(r)
-          return undefined
-        }
-        case BRT_COL_INFO: {
-          const counted = layout.columnRecord()
-          if (counted !== undefined) return counted
-          const f = reader.fixed(record.data, COL_INFO_MIN)
-          if (f === undefined) return malformed("truncated column info", part, record.offset)
-          if ((f.u16(16) & 0x01) !== 0) layout.hideColumns(f.u32(0), f.u32(4))
-          return undefined
-        }
-        case BRT_MERGE_CELL: {
-          const r = range(reader, record.data)
-          if (r === undefined) return malformed("bad merge range", part, record.offset)
-          return layout.merge(r)
-        }
-        default:
-          return undefined
-      }
-    }
+    const layoutRecord = layoutRecords(part, layout)
+    const handle = (record: Biff12Record): SpreadsheetError | undefined => scope.step(record) ? layoutRecord(record) : undefined
     return Effect.flatMap(readRecords(bytes, handle, limits, part), () => {
       const error = scope.end(part)
       if (error !== undefined) return Effect.fail(error)
