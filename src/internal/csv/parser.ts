@@ -265,39 +265,97 @@ class Tokenizer implements FieldSink, LexState {
 
 const ERRORS = new Set(["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA"])
 
-/**
- * Decimal numbers: optional sign, no extra leading zeros in the integer part
- * (so `007` and zip codes stay text), optional fraction and exponent, at
- * most 15 digits before the exponent, not counting zeros before the first
- * non-zero digit (so long IDs keep every digit).
- */
-const NUMBER = /^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+const PLUS = 0x2B
+const MINUS = 0x2D
+const DOT = 0x2E
+const ZERO = 0x30
+const NINE = 0x39
 
-const significantDigits = (s: string): number => {
-  let digits = 0
-  let leading = true
-  // progress: i increases up to the mantissa end
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i)
-    if (c === 0x65 || c === 0x45) break // e / E
-    if (c < 0x30 || c > 0x39) continue // sign or dot; the for-loop still advances i
-    if (leading && c === 0x30) continue
-    leading = false
-    digits++
+/** 10^0 to 10^22, the powers of ten that are exactly doubles, parsed from their literals. */
+const EXACT_POWERS: ReadonlyArray<number> = Array.from({ length: 23 }, (_, k) => Number(`1e${k}`))
+
+/** An exponent's sign and digits at `lastIndex`, ending the text. */
+const EXPONENT = /[+-]?\d+$/y
+
+/** What {@link scanDigits} has read of a number's digits so far. */
+interface Digits {
+  /** Digits from the first non-zero one on. */
+  significant: number
+  /** Those digits as an integer: exact while there are at most 15. */
+  mantissa: number
+}
+
+/** Reads the digits of `s` from `i` on into `scan`; returns where they end. */
+const scanDigits = (s: string, i: number, scan: Digits): number => {
+  const n = s.length
+  let significant = scan.significant
+  let mantissa = scan.mantissa
+  // progress: i increases up to n
+  for (; i < n; i++) {
+    const d = s.charCodeAt(i) - ZERO
+    if (d < 0 || d > NINE - ZERO) break
+    if (significant > 0 || d > 0) {
+      significant++
+      mantissa = mantissa * 10 + d
+    }
   }
-  return digits
+  scan.significant = significant
+  scan.mantissa = mantissa
+  return i
+}
+
+/**
+ * The number `s` spells, or undefined. Decimal numbers: optional sign, no
+ * extra leading zeros in the integer part (so `007` and zip codes stay
+ * text), optional fraction and exponent, at most 15 digits before the
+ * exponent, not counting zeros before the first non-zero digit (so long IDs
+ * keep every digit), finite. `-0` and values that round to 0 are 0 (Excel
+ * has no negative zero).
+ *
+ * Without an exponent and with at most 22 digits after the point, the value
+ * is the significant digits as an integer (exact: below 10^15) divided by
+ * an exact power of ten: one correctly rounded division, so the same double
+ * as `Number(s)` gives, without parsing the text again.
+ */
+const decimal = (s: string): number | undefined => {
+  const n = s.length
+  const sign = s.charCodeAt(0)
+  const intStart = sign === PLUS || sign === MINUS ? 1 : 0
+  const scan: Digits = { significant: 0, mantissa: 0 }
+  let i = scanDigits(s, intStart, scan)
+  const intDigits = i - intStart
+  if (intDigits > 1 && s.charCodeAt(intStart) === ZERO) return undefined
+  let fraction = 0
+  if (i < n && s.charCodeAt(i) === DOT) {
+    const fractionStart = i + 1
+    i = scanDigits(s, fractionStart, scan)
+    fraction = i - fractionStart
+  }
+  if (intDigits === 0 && fraction === 0) return undefined
+  if (scan.significant > 15) return undefined
+  if (i === n) {
+    // no exponent
+    if (fraction < EXACT_POWERS.length) {
+      const value = scan.mantissa / EXACT_POWERS[fraction]!
+      return sign === MINUS && value !== 0 ? -value : value
+    }
+  } else {
+    // an exponent, and nothing after it (most other text, such as dates, stops at the first test)
+    const e = s.charCodeAt(i)
+    if (e !== 0x65 && e !== 0x45) return undefined
+    EXPONENT.lastIndex = i + 1
+    if (!EXPONENT.test(s)) return undefined
+  }
+  const value = Number(s)
+  return Number.isFinite(value) ? (value === 0 ? 0 : value) : undefined
 }
 
 /** Type inference for `inferTypes: true`. */
 export const infer = (column: number, value: string): Cell.Cell => {
   const first = value.charCodeAt(0)
-  if ((first >= 0x30 && first <= 0x39) || first === 0x2B || first === 0x2D || first === 0x2E) {
-    if (NUMBER.test(value) && significantDigits(value) <= 15) {
-      const n = Number(value)
-      // `-0`, `-0.0`, `-0e5` are 0 (Excel has no negative zero)
-      if (Number.isFinite(n)) return Cell.number(column, n === 0 ? 0 : n)
-    }
-    return Cell.text(column, value)
+  if ((first >= ZERO && first <= NINE) || first === PLUS || first === MINUS || first === DOT) {
+    const n = decimal(value)
+    return n === undefined ? Cell.text(column, value) : Cell.number(column, n)
   }
   if (value.length === 4 || value.length === 5) {
     // toLowerCase, not toUpperCase: no non-ASCII character lower-cases to a

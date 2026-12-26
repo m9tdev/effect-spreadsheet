@@ -9,6 +9,7 @@ import * as Workbook from "../src/Workbook.ts"
 import { chunksOf, csvAoa, csvExit, csvRows, csvUntilError, enc, failureOf, toAoa } from "./helpers/run.ts"
 import { infer } from "../src/internal/csv/parser.ts"
 import { countYields } from "./helpers/yields.ts"
+import fc from "fast-check"
 
 describe("csv: structure", () => {
   it("empty input gives no rows", async () => {
@@ -592,6 +593,72 @@ describe("csv: type inference", () => {
   it("negative zero is inferred as 0", async () => {
     const rows = await Effect.runPromise(csvRows("-0,-0.0,-0e5,+0\n", { inferTypes: true }))
     for (const cell of rows[0]!.cells) assert.isTrue(Object.is(Cell.value(cell), 0), String(Cell.value(cell)))
+  })
+
+  // The documented number syntax, as one regular expression, and the
+  // platform's correctly rounded parser: what the inference must agree with.
+  const NUMBER_SYNTAX = /^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+  const significant = (s: string) => (/^[^eE]*/.exec(s)![0].replace(/\D/g, "").replace(/^0+/, "")).length
+  const documented = (s: string): number | undefined => {
+    if (!NUMBER_SYNTAX.test(s) || significant(s) > 15) return undefined
+    const n = Number(s)
+    return Number.isFinite(n) ? (n === 0 ? 0 : n) : undefined
+  }
+  const inferred = (s: string): number | undefined => {
+    const cell = infer(0, s)
+    return cell._tag === "Number" ? cell.value : undefined
+  }
+
+  it("numbers: the same value as Number gives, for up to 15 significant digits and any number of digits after the point", () => {
+    // digits before and after the point, with runs of zeros (leading,
+    // trailing, after the point), so the place of the point and the count
+    // of fraction digits both vary, past the 22 digits of exact powers of ten
+    const digits = (max: number) => fc.array(fc.constantFrom("0", "0", "0", "1", "5", "9", "3", "7"), { maxLength: max }).map((d) => d.join(""))
+    fc.assert(
+      fc.property(fc.constantFrom("", "-", "+"), digits(16), fc.boolean(), digits(30), (sign, int, dot, fraction) => {
+        const s = sign + int + (dot ? "." + fraction : "")
+        const value = inferred(s)
+        const expected = documented(s)
+        if (!Object.is(value, expected)) throw new Error(`${s}: ${value} instead of ${expected}`)
+      }),
+      { numRuns: 20_000 }
+    )
+  })
+
+  it("numbers: the documented syntax, on strings of signs, digits, points and exponents", () => {
+    const text = fc.array(fc.constantFrom("0", "1", "9", "0", "+", "-", ".", "e", "E", " ", "x"), { minLength: 1, maxLength: 12 }).map((c) => c.join(""))
+    fc.assert(
+      fc.property(text, (s) => {
+        const value = inferred(s)
+        const expected = documented(s)
+        if (!Object.is(value, expected)) throw new Error(`${JSON.stringify(s)}: ${value} instead of ${expected}`)
+      }),
+      { numRuns: 50_000 }
+    )
+  })
+
+  it("numbers: exact at the edge of the exact powers of ten and of 15 digits", () => {
+    const cases: Array<[string, number | undefined]> = [
+      ["0.0000000000000000000001", 1e-22],
+      ["0.00000000000000000000001", 1e-23],
+      ["-0.000000000000000000000123", -1.23e-22],
+      ["999999999999999", 999999999999999],
+      ["9999999999999999", undefined],
+      ["99999999999999.9", 99999999999999.9],
+      ["0.1", 0.1],
+      ["0.3", 0.3],
+      ["123.456", 123.456],
+      ["-.5", -0.5],
+      ["+.5e1", 5],
+      ["1.e2", 100],
+      ["1e", undefined],
+      ["1e+", undefined],
+      ["1.2.3", undefined],
+      ["+-1", undefined],
+      ["00.5", undefined],
+      ["0.", 0]
+    ]
+    assert.deepStrictEqual(cases.map(([s]) => [s, inferred(s)]), cases)
   })
 
   it("keeps as text: leading zeros, long digit strings, separators, dates, formulas, padding", async () => {
