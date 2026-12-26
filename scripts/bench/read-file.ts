@@ -4,13 +4,18 @@
  * that one read's; the median of the rounds is printed per file. Not a test:
  * the numbers depend on the machine and its load (cpuMs less so than ms).
  *
- * Run: node scripts/bench/read-file.ts [--rounds N] [--node-arg ARG]... [--tree DIR]... FILE...
+ * Run: node scripts/bench/read-file.ts [--rounds N] [--node-arg ARG]... [--tree DIR]... [--records] FILE...
  *
  * With `--tree DIR` (twice or more: a checkout of main and one of a branch,
  * each with this script and its dependencies installed), each round reads
  * every file once with each tree's reader, interleaved, so load changes on
  * the machine hit every tree alike; the medians and the fastest round (min)
  * are printed per file and tree.
+ *
+ * With `--records`, each sheet's rows go through `Spreadsheet.toRecords`
+ * (the first row as the header) and every key and value of every record is
+ * read, as an app reading records would; `rows` and `cells` then count
+ * records and keys.
  *
  * Per file: openMs (Spreadsheet.read), rowsMs (streaming all rows), ms (both),
  * cpuMs (process CPU of both), maxRssMB (the process's peak resident memory,
@@ -25,7 +30,7 @@ import { fileURLToPath } from "node:url"
 const self = fileURLToPath(import.meta.url)
 
 /** One read in this process; prints its JSON line. */
-const once = async (path: string) => {
+const once = async (path: string, records: boolean) => {
   const { Effect, Stream } = await import("effect")
   const Spreadsheet = await import("../../src/Spreadsheet.ts")
   const Workbook = await import("../../src/Workbook.ts")
@@ -44,6 +49,19 @@ const once = async (path: string) => {
   const opened = performance.now()
   // progress: s up to the sheet count
   for (let s = 0; s < workbook.sheets.length; s++) {
+    if (records) {
+      await Effect.runPromise(Stream.runForEach(Spreadsheet.toRecords(Workbook.rows(workbook, s), { header: "first-row" }), (record) =>
+        Effect.sync(() => {
+          rows++
+          // progress: one key per iteration
+          for (const key in record) {
+            cells++
+            const value = record[key]
+            mix(`${key}:${String(value instanceof Date ? value.getTime() : value)}|`)
+          }
+        })))
+      continue
+    }
     await Effect.runPromise(Stream.runForEach(Workbook.rows(workbook, s), (row) =>
       Effect.sync(() => {
         rows++
@@ -76,23 +94,25 @@ const median = (values: ReadonlyArray<number>) => {
 
 const args = process.argv.slice(2)
 if (args[0] === "--once") {
-  await once(args[1]!)
+  await once(args[1]!, args[2] === "--records")
 } else {
   let rounds = 5
   const nodeArgs: Array<string> = []
   const trees: Array<string> = []
   const files: Array<string> = []
+  let records = false
   // progress: i increases by 1 or 2 each turn, up to args.length
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--rounds") rounds = Number(args[++i])
     else if (args[i] === "--node-arg") nodeArgs.push(args[++i]!)
     else if (args[i] === "--tree") trees.push(args[++i]!)
+    else if (args[i] === "--records") records = true
     else files.push(args[i]!)
   }
   const scripts = trees.length === 0 ? [self] : trees.map((tree) => `${tree}/scripts/bench/read-file.ts`)
   const runOnce = (script: string, file: string): Record<string, number | string> => {
     try {
-      const out = execFileSync(process.execPath, [...nodeArgs, script, "--once", file], {
+      const out = execFileSync(process.execPath, [...nodeArgs, script, "--once", file, ...(records ? ["--records"] : [])], {
         encoding: "utf8",
         maxBuffer: 1 << 20,
         stdio: ["ignore", "pipe", "pipe"]
