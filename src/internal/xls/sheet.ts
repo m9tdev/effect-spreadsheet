@@ -48,7 +48,7 @@ import type { Row, SheetDetails } from "../../Workbook.ts"
 import { readRichString, RecordCursor } from "../biff/cursor.ts"
 import { type BiffRecord, CONTINUE, Embedded, EOF, readBof, SubstreamReader } from "../biff/records.ts"
 import { decodeRk, ERROR_CODES } from "../binary.ts"
-import { FixedReader, type StringFailure } from "../binary/layout.ts"
+import { FixedReader, RecordView, type StringFailure } from "../binary/layout.ts"
 import { WorkMeter } from "../meter.ts"
 import { numberCell } from "../numFmt.ts"
 import { LayoutBuilder } from "../sheet/layout.ts"
@@ -221,15 +221,29 @@ class U32List {
  * slot's numbers are read in order without grouping them first.
  */
 class Chains {
-  /** The numbers, and each one's next in its slot's chain (0 for none). */
-  readonly values = new U32List()
-  readonly next = new U32List()
+  /**
+   * The numbers, and each one's next in its slot's chain (0 for none).
+   * Most sheets note nothing, and a sheet's index is made on every rows
+   * and records read, so these and the slot tables are made at the first
+   * push: until then they are the shared empty `UNUSED` and `NO_SLOTS`,
+   * which nothing writes to.
+   */
+  values = UNUSED
+  next = UNUSED
   /** Each slot's first and last entry (0 for none). */
-  head = new Uint32Array(64)
-  private tail = new Uint32Array(64)
+  private head: Uint32Array = NO_SLOTS
+  private tail: Uint32Array = NO_SLOTS
+  /** The slots the tables have room for: those of the index, which may have grown before the first push. */
+  private size = 64
 
   /** Notes `value` for `slot`, after the slot's earlier ones. */
   push(slot: number, value: number): void {
+    if (this.values === UNUSED) {
+      this.values = new U32List()
+      this.next = new U32List()
+      this.head = new Uint32Array(this.size)
+      this.tail = new Uint32Array(this.size)
+    }
     this.values.push(value)
     this.next.push(0)
     const entry = this.values.length
@@ -239,8 +253,15 @@ class Chains {
     this.tail[slot] = entry
   }
 
+  /** The first entry of `slot`'s chain (0 for none; always 0 before the first push, when the table is empty). */
+  first(slot: number): number {
+    return this.head[slot] ?? 0
+  }
+
   /** Room for `size` slots. */
   grow(size: number): void {
+    this.size = size
+    if (this.values === UNUSED) return
     const head = new Uint32Array(size)
     head.set(this.head)
     this.head = head
@@ -249,6 +270,10 @@ class Chains {
     this.tail = tail
   }
 }
+
+/** The tables of a `Chains` before its first push: empty, never written to. */
+const UNUSED = new U32List()
+const NO_SLOTS = new Uint32Array(0)
 
 /**
  * Where a sheet's rows are, by row: one slot per row with cell records or
@@ -419,7 +444,7 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
    * on records out of place (`maxDisplacedRecords`).
    */
   const place = (slot: number, record: BiffRecord): void => {
-    const end = record.offset + 4 + record.data.length
+    const end = record.end
     if (slot !== runSlot) {
       runSlot = slot
       runDisplaced = (index.flags[slot]! & RANGED) !== 0
@@ -446,11 +471,11 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
    * wait ends).
    */
   const cellRecord = (record: BiffRecord, slot: number): void => {
-    const { data } = record
+    const length = record.end - record.start
     let error: SpreadsheetError | undefined
     switch (record.type) {
       case LABELSST: {
-        const f = fields.fixed(data, LABELSST_MIN)
+        const f = fields.fixedIn(record, LABELSST_MIN)
         if (f === undefined) error = truncated(part, record)
         else if (globals.strings[f.u32(6)] === undefined) error = malformed(part, `shared string ${f.u32(6)} doesn't exist`, record.offset)
         else error = countCells(f.u16(2), 1)
@@ -458,11 +483,11 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
       }
       case LABEL:
       case RSTRING: {
-        const f = fields.fixed(data, CELL_MIN)
+        const f = fields.fixedIn(record, CELL_MIN)
         if (f === undefined) error = truncated(part, record)
         else {
           const column = f.u16(2)
-          const failed = stringFailure(data, CELL_MIN, globals.text, 2)
+          const failed = stringFailure(record.data, CELL_MIN, globals.text, 2)
           error = failed !== undefined ? stringFailed(failed, part, record, limits) : countCells(column, 1)
         }
         break
@@ -472,18 +497,18 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
       case BOOLERR:
       case BLANK: {
         const min = record.type === NUMBER ? NUMBER_MIN : record.type === RK ? RK_MIN : record.type === BOOLERR ? BOOLERR_MIN : CELL_MIN
-        const f = fields.fixed(data, min)
+        const f = fields.fixedIn(record, min)
         error = f === undefined ? truncated(part, record) : countCells(f.u16(2), 1)
         break
       }
       case MULRK:
       case MULBLANK: {
-        const f = fields.fixed(data, MUL_MIN)
+        const f = fields.fixedIn(record, MUL_MIN)
         if (f === undefined) error = truncated(part, record)
         else {
           const first = f.u16(2)
-          const last = f.u16(data.length - 2)
-          const count = (data.length - MUL_MIN) / (record.type === MULRK ? 6 : 2)
+          const last = f.u16(length - 2)
+          const count = (length - MUL_MIN) / (record.type === MULRK ? 6 : 2)
           error = !Number.isInteger(count) || last - first + 1 !== count
             ? malformed(part, `record 0x${record.type.toString(16)} doesn't match its column range`, record.offset)
             : countCells(first, count)
@@ -492,13 +517,13 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
       }
       default: {
         // FORMULA, FORMULA_BIFF4
-        const f = fields.fixed(data, FORMULA_MIN)
+        const f = fields.fixedIn(record, FORMULA_MIN)
         if (f === undefined) error = truncated(part, record)
         else if (f.u16(12) === 0xFFFF && f.u8(6) === 0) {
           // a string result, in the STRING record that comes next
           waitSlot = slot
           waitColumn = f.u16(2)
-          waitNext = record.offset + 4 + data.length
+          waitNext = record.end
           index.complete[slot] = Infinity
         } else error = countCells(f.u16(2), 1)
       }
@@ -523,14 +548,15 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
     if (record instanceof Embedded) {
       if (failure === undefined && waitSlot !== -1) endWait(record.offset)
     } else {
-      const { type, data } = record
+      const type = record.type
+      const length = record.end - record.start
       if (failure === undefined && waitSlot !== -1 && !keepsWait(type)) endWait(record.offset)
       if (type === EOF) break
       if (isCell(type)) {
         // the row of every cell record long enough for it, as read in
         // stream order, also after a failure: rows not complete before it
         // don't go out
-        const f = fields.fixed(data, ROW_FIELD_MIN)
+        const f = fields.fixedIn(record, ROW_FIELD_MIN)
         if (f !== undefined) {
           const slot = index.slotOf(f.u16(0))
           if (index.complete[slot]! < record.offset) index.complete[slot] = record.offset
@@ -540,12 +566,12 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
         // the declared row and its hidden flag, wherever the ROW record is
         // (the flags byte if the record reaches it); a ROW cut before
         // ROW_MIN fails where it is
-        const f = fields.fixed(data, ROW_FIELD_MIN)
+        const f = fields.fixedIn(record, ROW_FIELD_MIN)
         if (f !== undefined) {
           const slot = index.slotOf(f.u16(0))
-          index.flags[slot] = index.flags[slot]! | DECLARED | (data.length > 12 && (f.u8(12) & 0x20) !== 0 ? HIDDEN : 0)
+          index.flags[slot] = index.flags[slot]! | DECLARED | (length > 12 && (f.u8(12) & 0x20) !== 0 ? HIDDEN : 0)
         }
-        if (failure === undefined && data.length < ROW_MIN) fail(truncated(part, record), record.offset)
+        if (failure === undefined && length < ROW_MIN) fail(truncated(part, record), record.offset)
       } else if (type === STRING && failure === undefined && waitSlot !== -1) {
         // the formula's string result: BIFF8, an XLUnicodeString maybe
         // continued (the reader moved past its CONTINUEs), its character
@@ -555,7 +581,7 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
         const read = globals.biff8
           ? readRichString(new RecordCursor(context.stream, record, context.end), limits.maxStringLength, false)
           : undefined
-        const failed = read === undefined ? stringFailure(data, 0, globals.text, 2) : read._tag === "Ok" ? undefined : read
+        const failed = read === undefined ? stringFailure(record.data, 0, globals.text, 2) : read._tag === "Ok" ? undefined : read
         const error = failed !== undefined ? stringFailed(failed, part, record, limits) : countCells(waitColumn, 1)
         if (error !== undefined) fail(error, record.offset)
       }
@@ -583,6 +609,8 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
   /** The current row's next noted STRING (0 for none; see `formulaString`). */
   let note = 0
   const fields = new FixedReader()
+  /** One reader for every row's range of records, pointed at each in turn. */
+  let reader: SubstreamReader | undefined
   const row = new RowCells([])
   /** The rows taken so far are complete after this offset: the most of theirs. */
   let completeAt = -1
@@ -594,7 +622,7 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
   }
   /** The text of the STRING record at `at`, as the index pass checked it. */
   const stringAt = (at: number): string | SpreadsheetError => {
-    const record = { type: STRING, offset: at, data: stream.subarray(at + 4, at + 4 + (stream[at + 2]! | (stream[at + 3]! << 8))) }
+    const record = new RecordView(STRING, at, stream, at + 4, at + 4 + (stream[at + 2]! | (stream[at + 3]! << 8)))
     const read = globals.biff8
       ? readRichString(new RecordCursor(stream, record, context.end), limits.maxStringLength)
       : readString(record.data, 0, globals.text, 2)
@@ -607,7 +635,7 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
    * noted (the row's FORMULAs are decoded in stream order, as noted).
    */
   const formulaString = (record: BiffRecord): string | SpreadsheetError => {
-    const next = record.offset + 4 + record.data.length
+    const next = record.end
     if (next + 4 > context.end) return ""
     const type = stream[next]! | (stream[next + 1]! << 8)
     if (type === STRING) return stringAt(next)
@@ -621,10 +649,9 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
    * The index pass checked it: a failure here is defensive.
    */
   const decode = (record: BiffRecord): SpreadsheetError | undefined => {
-    const { data } = record
     switch (record.type) {
       case LABELSST: {
-        const f = fields.fixed(data, LABELSST_MIN)
+        const f = fields.fixedIn(record, LABELSST_MIN)
         if (f === undefined) return truncated(part, record)
         const value = globals.strings[f.u32(6)]
         if (value === undefined) return malformed(part, `shared string ${f.u32(6)} doesn't exist`, record.offset)
@@ -633,37 +660,37 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
       }
       case LABEL:
       case RSTRING: {
-        const f = fields.fixed(data, CELL_MIN)
+        const f = fields.fixedIn(record, CELL_MIN)
         if (f === undefined) return truncated(part, record)
         const column = f.u16(2)
-        const text = readString(data, CELL_MIN, globals.text, 2)
+        const text = readString(record.data, CELL_MIN, globals.text, 2)
         if (text._tag !== "Ok") return stringFailed(text, part, record, limits)
         add(Cell.text(column, text.value))
         return undefined
       }
       case NUMBER: {
-        const f = fields.fixed(data, NUMBER_MIN)
+        const f = fields.fixedIn(record, NUMBER_MIN)
         if (f === undefined) return truncated(part, record)
         add(xfNumber(globals, f.u16(2), f.u16(4), f.f64(6)))
         return undefined
       }
       case RK: {
-        const f = fields.fixed(data, RK_MIN)
+        const f = fields.fixedIn(record, RK_MIN)
         if (f === undefined) return truncated(part, record)
         add(xfNumber(globals, f.u16(2), f.u16(4), decodeRk(f.u32(6))))
         return undefined
       }
       case MULRK:
       case MULBLANK: {
-        const f = fields.fixed(data, MUL_MIN)
+        const f = fields.fixedIn(record, MUL_MIN)
         if (f === undefined) return truncated(part, record)
         const first = f.u16(2)
         const mulrk = record.type === MULRK
         const width = mulrk ? 6 : 2
-        const count = (data.length - MUL_MIN) / width
+        const count = (record.end - record.start - MUL_MIN) / width
         // the cells fill the record between colFirst and colLast (checked by
         // the index pass): cell k's ixfe at 4 + width * k (and its rk after
-        // it) ends by data.length - 2. progress: k up to count
+        // it) ends 2 bytes before the record's end. progress: k up to count
         let sorted = 0
         for (let k = 0; k < count; k++) {
           const cell = mulrk ? xfNumber(globals, first + k, f.u16(4 + width * k), decodeRk(f.u32(6 + width * k))) : Cell.empty(first + k)
@@ -673,7 +700,7 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
         return undefined
       }
       case BOOLERR: {
-        const f = fields.fixed(data, BOOLERR_MIN)
+        const f = fields.fixedIn(record, BOOLERR_MIN)
         if (f === undefined) return truncated(part, record)
         const column = f.u16(2)
         const value = f.u8(6)
@@ -681,14 +708,14 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
         return undefined
       }
       case BLANK: {
-        const f = fields.fixed(data, CELL_MIN)
+        const f = fields.fixedIn(record, CELL_MIN)
         if (f === undefined) return truncated(part, record)
         add(Cell.empty(f.u16(2)))
         return undefined
       }
       default: {
         // FORMULA, FORMULA_BIFF4
-        const f = fields.fixed(data, FORMULA_MIN)
+        const f = fields.fixedIn(record, FORMULA_MIN)
         if (f === undefined) return truncated(part, record)
         const column = f.u16(2)
         if (f.u16(12) !== 0xFFFF) {
@@ -720,11 +747,12 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
     if (failure !== undefined && completeAt >= failAt) break
     const flags = index.flags[slot]!
     row.reset([])
-    note = noted.head[slot]!
+    note = noted.first(slot)
     if ((flags & RANGED) !== 0) {
       // the row's records that came together: cell records of other rows
       // don't come between them, other records may (embedded substreams too)
-      const reader = new SubstreamReader(stream, part, index.start[slot]!, index.end[slot]!)
+      if (reader === undefined) reader = new SubstreamReader(stream, part, index.start[slot]!, index.end[slot]!)
+      else reader.rewind(index.start[slot]!, index.end[slot]!)
       for (let record = reader.read(); record !== undefined; record = reader.read()) {
         if (record instanceof MalformedFile) return record
         tally.steps++
@@ -740,9 +768,9 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
       }
     }
     // progress: each entry is later in the chain than the last (entries numbered in order), up to the slot's last
-    for (let entry = displaced.head[slot]!; entry !== 0; entry = displaced.next.items[entry - 1]!) {
+    for (let entry = displaced.first(slot); entry !== 0; entry = displaced.next.items[entry - 1]!) {
       const at = displaced.values.items[entry - 1]!
-      const record = { type: stream[at]! | (stream[at + 1]! << 8), offset: at, data: stream.subarray(at + 4, at + 4 + (stream[at + 2]! | (stream[at + 3]! << 8))) }
+      const record = new RecordView(stream[at]! | (stream[at + 1]! << 8), at, stream, at + 4, at + 4 + (stream[at + 2]! | (stream[at + 3]! << 8)))
       tally.steps++
       const error = decode(record)
       if (error !== undefined) return error
@@ -855,22 +883,24 @@ const walkDetails = (context: SheetContext, walked: Walked, report: Effect.Effec
       if (record instanceof MalformedFile) return yield* Effect.fail(record)
       if (record instanceof Embedded) continue
       if (record.type === EOF) break
-      const { data } = record
+      // read in place, as most records here are neither of these: only a
+      // MERGECELLS, whose ranges are read in a loop, gets a view of its data
       if (record.type === DIMENSIONS) {
         // a cut DIMENSIONS is ignored, as is an empty one
         const biff8 = globals.biff8
-        const f = fields.fixed(data, biff8 ? DIMENSIONS_MIN_BIFF8 : DIMENSIONS_MIN_BIFF5)
+        const f = fields.fixedIn(record, biff8 ? DIMENSIONS_MIN_BIFF8 : DIMENSIONS_MIN_BIFF5)
         if (f === undefined) continue
         const [r1, r2, c1, c2] = biff8 ? [f.u32(0), f.u32(4), f.u16(8), f.u16(10)] : [f.u16(0), f.u16(2), f.u16(4), f.u16(6)]
         if (r2 > r1 && c2 > c1) layout.dimension({ firstRow: r1, firstColumn: c1, lastRow: r2 - 1, lastColumn: c2 - 1 })
       } else if (record.type === COLINFO) {
         const tooMany = layout.columnRecord()
         if (tooMany !== undefined) return yield* Effect.fail(tooMany)
-        const f = fields.fixed(data, COLINFO_MIN)
+        const f = fields.fixedIn(record, COLINFO_MIN)
         if (f === undefined) return yield* Effect.fail(malformed(part, "truncated COLINFO", record.offset))
         // the part at or past maxColumns is dropped, as in XLSX
         if ((f.u16(8) & 0x01) !== 0) layout.hideColumns(f.u16(0), f.u16(2))
       } else if (record.type === MERGECELLS) {
+        const data = record.data
         const f = fields.fixed(data, MERGECELLS_COUNT)
         if (f === undefined || MERGECELLS_COUNT + MERGE_SIZE * f.u16(0) > data.length) {
           return yield* Effect.fail(malformed(part, "truncated MERGECELLS", record.offset))

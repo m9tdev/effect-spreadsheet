@@ -9,8 +9,9 @@
  * `maxRecordBytes` is a `LimitExceeded` before any of the data is held.
  *
  * Parts are fed chunk by chunk, as they inflate (`RecordSplitter.feed`):
- * a record inside one chunk is a view of it; one that spans chunks is
- * copied once into a buffer of its size. Every byte of input is consumed
+ * a record inside one chunk is a range of it (read in place, its `data`
+ * view made only when read); one that spans chunks is copied once into a
+ * buffer of its size. Every byte of input is consumed
  * by exactly one header or record body, so a part of n bytes gives at most
  * n / 2 records (the smallest record, `[type][0]`, takes 2 bytes), and the
  * work is linear in n. A record cut off by the end of the part is a
@@ -24,14 +25,15 @@
 import { Effect, Stream } from "effect"
 import { LimitExceeded, MalformedFile, type SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
+import { RecordView, type RecordBytes } from "../binary/layout.ts"
 import { type PushDecoder, stopped } from "../decode.ts"
 import { type Meter, WorkMeter } from "../meter.ts"
 
-export interface Biff12Record {
+/** A record: its data is `bytes[start, end)` (see `RecordBytes`). */
+export interface Biff12Record extends RecordBytes {
   readonly type: number
   /** Offset of the record header in the part. */
   readonly offset: number
-  readonly data: Uint8Array
 }
 
 /**
@@ -77,12 +79,13 @@ export class RecordSplitter {
     return new MalformedFile({ format: "xlsb", part: this.part, offset: this.start, reason })
   }
 
-  private emit<H extends Handled>(onRecord: (record: Biff12Record) => H, data: Uint8Array): H {
+  /** Hands `bytes[from, to)` to `onRecord` as the current record's data. */
+  private emit<H extends Handled>(onRecord: (record: Biff12Record) => H, bytes: Uint8Array, from: number, to: number): H {
     this.records++
     this.state = TYPE
     this.varintBytes = 0
     this.body = undefined
-    return onRecord({ type: this.type, offset: this.start, data })
+    return onRecord(new RecordView(this.type, this.start, bytes, from, to))
   }
 
   /**
@@ -116,8 +119,10 @@ export class RecordSplitter {
         }
       } else if (this.state === SIZE) {
         const byte = chunk[at++]!
-        // 4 x 7 bits: at most 2^28 - 1, no overflow
-        this.size += (byte & 0x7F) * 2 ** (7 * this.varintBytes)
+        // 4 x 7 bits: at most 2^28 - 1, so the shift can't overflow. A shift,
+        // not `* 2 ** n`: `**` gives a heap number, which turns this field
+        // (and every record's offset after it) into a boxed double
+        this.size |= (byte & 0x7F) << (7 * this.varintBytes)
         this.varintBytes++
         if ((byte & 0x80) !== 0) {
           if (this.varintBytes === 4) {
@@ -131,16 +136,16 @@ export class RecordSplitter {
           return new LimitExceeded({ limit: "maxRecordBytes", max: this.maxRecordBytes, actual: this.size })
         }
         if (this.size === 0) {
-          const handled = this.emit(onRecord, EMPTY)
+          const handled = this.emit(onRecord, EMPTY, 0, 0)
           if (handled !== undefined) {
             this.offset += at
             return handled
           }
         } else if (n - at >= this.size) {
-          // the whole body is in this chunk: a view of it
-          const data = chunk.subarray(at, at + this.size)
+          // the whole body is in this chunk: a range of it
+          const from = at
           at += this.size
-          const handled = this.emit(onRecord, data)
+          const handled = this.emit(onRecord, chunk, from, at)
           if (handled !== undefined) {
             this.offset += at
             return handled
@@ -158,7 +163,7 @@ export class RecordSplitter {
         at += take
         this.filled += take
         if (this.filled === body.length) {
-          const handled = this.emit(onRecord, body)
+          const handled = this.emit(onRecord, body, 0, body.length)
           if (handled !== undefined) {
             this.offset += at
             return handled

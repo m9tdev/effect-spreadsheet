@@ -262,6 +262,51 @@ describe("biff substream reader", () => {
     const reader = new SubstreamReader(stream, "sheet", 0, stream.length, STRING)
     expect(reader.read()).toMatchObject({ _tag: "MalformedFile", offset: 10 })
   })
+
+  it("records kept past the next read keep their own type, offset and data, read in place", () => {
+    const stream = concat([record(0x0203, [1, 2, 3]), record(0x0201, []), record(0x027E, [4, 5, 6, 7]), record(0x000A, [8])])
+    const reader = new SubstreamReader(stream, "Workbook")
+    const kept: Array<BiffRecord> = []
+    // progress: every read moves the reader on, up to the end
+    for (let r = reader.read(); r !== undefined; r = reader.read()) {
+      if (r instanceof MalformedFile || r instanceof Embedded) throw new Error("expected a record")
+      kept.push(r)
+    }
+    expect(kept.map((r) => [r.type, r.offset, Array.from(r.data), r.start, r.end])).toEqual([
+      [0x0203, 0, [1, 2, 3], 4, 7],
+      [0x0201, 7, [], 11, 11],
+      [0x027E, 11, [4, 5, 6, 7], 15, 19],
+      [0x000A, 19, [8], 23, 24]
+    ])
+    const plain = new RecordReader(stream, "Workbook")
+    const first = nextOf(plain)
+    nextOf(plain)
+    expect([first.type, first.offset, Array.from(first.data)]).toEqual([0x0203, 0, [1, 2, 3]])
+  })
+
+  it("rewind reads a range of the same bytes as a new reader would: outside any embedded substream, bounded by the bytes", () => {
+    const stream = concat([
+      record(NUMBER, [1]), // 0
+      record(BOF, [0, 6, 0x20, 0]), // 5: opens an embedded substream the first range doesn't close
+      record(NUMBER, [2]), // 13
+      record(NUMBER, [3]), // 18
+      new Uint8Array([0x03, 0x02, 0x10, 0x00, 4]) // 23: a record that runs past the bytes
+    ])
+    const reader = new SubstreamReader(stream, "sheet", 0, 13)
+    expect(reader.read()).toMatchObject({ type: NUMBER, offset: 0 })
+    expect(reader.read()).toEqual(new Embedded(5, true))
+    expect(reader.read()).toBeUndefined()
+    // the next range starts outside the embedded substream the last one opened
+    reader.rewind(13, 23)
+    expect(reader.read()).toMatchObject({ type: NUMBER, offset: 13, data: new Uint8Array([2]) })
+    expect(reader.read()).toMatchObject({ type: NUMBER, offset: 18, data: new Uint8Array([3]) })
+    expect(reader.read()).toBeUndefined()
+    // an end past the bytes is the bytes' end: the cut record is the stream's error
+    reader.rewind(23, stream.length + 100)
+    const cut = reader.read()
+    expect(cut).toBeInstanceOf(MalformedFile)
+    expect(cut).toMatchObject({ offset: 23, reason: "record 0x203 runs past the end of the stream" })
+  })
 })
 
 describe("biff CONTINUE records in bounded steps", () => {
