@@ -170,7 +170,7 @@ export const readCsv: (
  * Cost is bounded per run: every cell of the rows (Empty included) counts
  * against `maxCellsPerSheet`, every `defval` fill against `maxRecordFields`;
  * going over fails with `LimitExceeded` after the records built so far.
- * Records come out in batches of about 64 Ki keys, yielding in between, so a
+ * Records are built in steps of about 64 Ki keys, yielding in between, so a
  * wide header times many rows doesn't block the event loop. The limits come
  * from the `SpreadsheetLimits` in context where the records are produced
  * (plus `options.limits`), not from the workbook the rows came from.

@@ -375,6 +375,69 @@ describe("toRecords", () => {
     expect(run.maxPerTurn).toBeLessThanOrEqual(8)
   }, 60_000)
 
+  // The stream yields by work, not per upstream chunk: these rows come
+  // `chunkSize` per chunk (default one) from a source that never yields, so
+  // every yield the meter sees is the records stream's own.
+  const recordTurns = async (rows: ReadonlyArray<Row>, options: Spreadsheet.RecordsOptions, chunkSize = 1) => {
+    let emitted = 0
+    let sinceTurn = 0
+    let maxPerTurn = 0
+    let turns = 0
+    const meter = {
+      add: () => {},
+      turn: () => {
+        turns++
+        maxPerTurn = Math.max(maxPerTurn, sinceTurn)
+        sinceTurn = 0
+      }
+    }
+    const stream = Spreadsheet.toRecords(Stream.rechunk(Stream.fromIterable(rows), chunkSize), options)
+    await Effect.runPromise(metered(meter, Stream.runForEach(stream, () =>
+      Effect.sync(() => {
+        emitted++
+        sinceTurn++
+      }))))
+    return { emitted, turns, maxPerTurn: Math.max(maxPerTurn, sinceTurn) }
+  }
+
+  it("a wide header times many rows yields every ~64 Ki keys, across upstream chunks", async () => {
+    const width = 1000
+    const row = (index: number): Row => ({
+      index,
+      hidden: false,
+      cells: Array.from({ length: width }, (_, column) => Cell.number(column, index))
+    })
+    const rows = Array.from({ length: 1001 }, (_, i) => row(i))
+    const run = await recordTurns(rows, { header: "first-row" })
+    expect(run.emitted).toBe(1000)
+    // 1001 units per record: a yield every 66 records, about 15 in all
+    expect(run.maxPerTurn).toBeLessThanOrEqual(66)
+    expect(run.turns).toBeGreaterThanOrEqual(14)
+    expect(run.turns).toBeLessThanOrEqual(16)
+  })
+
+  it("many small upstream chunks share a yield; rows without keys still count", async () => {
+    const oneCell = Array.from({ length: 100_000 }, (_, index): Row => ({ index, hidden: false, cells: [Cell.number(0, index)] }))
+    const small = await recordTurns(oneCell, { header: "first-row" })
+    expect(small.emitted).toBe(99_999)
+    // 2 units per row (a key and the row): 200 000 units, about 3 yields,
+    // not one per chunk
+    expect(small.turns).toBeGreaterThanOrEqual(2)
+    expect(small.turns).toBeLessThanOrEqual(4)
+    // in one big chunk, a step ends once 64 Ki units are spent: 32 768 rows
+    // of 2 units each
+    const whole = await recordTurns(oneCell, { header: ["a"] }, oneCell.length)
+    expect(whole.emitted).toBe(100_000)
+    expect(whole.maxPerTurn).toBe(32_768)
+    expect(whole.turns).toBe(3)
+    // blank rows write no key, but each row is work: 200 000 rows, 3 yields
+    const blank = Array.from({ length: 200_000 }, (_, index): Row => ({ index, hidden: false, cells: [] }))
+    const blanks = await recordTurns(blank, { header: ["a"] })
+    expect(blanks.emitted).toBe(0)
+    expect(blanks.turns).toBeGreaterThanOrEqual(2)
+    expect(blanks.turns).toBeLessThanOrEqual(4)
+  })
+
   it("record values are typed: cell values, plus the defval type", () => {
     const rows: Array<Row> = [{ index: 0, hidden: false, cells: [Cell.text(0, "a")] }]
     expectTypeOf(Spreadsheet.toRecords(rows, { header: "first-row" })).toEqualTypeOf<
