@@ -212,11 +212,12 @@ export const nodeZlib = (runtime: Runtime): NodeZlib | undefined => {
 /**
  * Entries whose declared size is at most this, and whose compressed data
  * fits in one `FEED_BYTES` slice, are inflated by Node's zlib in one call.
- * That call blocks the thread, so the bound keeps it to a fraction of a
- * millisecond; larger entries inflate on the thread pool while the reader
- * parses what came out before.
+ * That call blocks the thread, so the bound keeps it to about 0.3 ms;
+ * larger entries inflate on the thread pool while the reader parses what
+ * came out before. (64 KiB left a part of 76-138 KB to the stream, which
+ * cost a read more than the one call; 1 MiB gained nothing more.)
  */
-export const ONE_CALL_BYTES = 64 * 1024
+export const ONE_CALL_BYTES = 256 * 1024
 
 /**
  * Node's `DecompressionStream` hands out its output in chunks of this size
