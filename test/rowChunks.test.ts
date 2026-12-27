@@ -1,5 +1,6 @@
 /** Rows in chunks of a bounded number of cells, with a yield between the pieces of a cut chunk. */
 import { Cause, Effect, Stream } from "effect"
+import * as Scheduler from "effect/Scheduler"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Csv from "../src/csv/index.ts"
 import { boundedRows, CHUNK_CELLS, cutsRowsFor, PROBE_CELLS } from "../src/internal/rowChunks.ts"
@@ -162,6 +163,21 @@ describe("boundedRows", () => {
     expect(chunks[0]!.length).toBe(PROBE_CELLS)
     expect(chunks.slice(2, -1).every((chunk) => chunk.length === CHUNK_CELLS)).toBe(true)
     expect(turns).toBe(Math.ceil(rows.length / CHUNK_CELLS) - 1)
+  })
+
+  it("leaves the pieces as big as the bound under a budget too small to share", async () => {
+    // a consumer of several operations per row, under a budget of 64 operations (the fiber yields every few rows)
+    const rows = Array.from({ length: 5_000 }, (_, k) => row(k, 1))
+    const perRow = (r: Row) => Effect.andThen(Effect.andThen(Effect.void, Effect.void), Effect.succeed(r))
+    const before = yieldsTaken()
+    const out = await Effect.runPromise(
+      Stream.runCollect(Stream.mapEffect(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), perRow)).pipe(
+        Effect.provideService(Scheduler.MaxOpsBeforeYield, 64)
+      )
+    )
+    expect(Array.from(out)).toEqual(rows)
+    // one yield before each piece after the first, as without a budget to share: pieces of 1024 cells
+    expect(yieldsTaken() - before).toBe(Math.ceil(rows.length / CHUNK_CELLS) - 1)
   })
 
     it("passes an upstream error on after the rows before it", async () => {

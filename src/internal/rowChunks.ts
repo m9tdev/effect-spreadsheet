@@ -141,9 +141,14 @@ export const boundedRows = <E, R>(
         // its count; a probe tells, where twice the estimate would cut pieces
         else if (2 * perCell * maxCells > budget * FILL - PULL_OPS) probe = true
       }
-      /** The most cells the next piece may hold, from a fiber count of `ops` (0 if not even one fits). */
+      /**
+       * The most cells the next piece may hold, from a fiber count of `ops`
+       * (0 if not even one fits). Under a budget too small to share (an
+       * application's choice to yield every few operations), as many as
+       * the bound allows, as before.
+       */
       const room = (ops: number, budget: number): number =>
-        perCell === 0 ? maxCells : Math.min(maxCells, Math.floor((budget * FILL - PULL_OPS - ops) / perCell))
+        perCell === 0 || budget * FILL < 2 * PULL_OPS ? maxCells : Math.min(maxCells, Math.floor((budget * FILL - PULL_OPS - ops) / perCell))
       /** The next piece of `pending`, from `at`: as many rows as fit in `limit` cells, at least one. */
       const cutAt = (limit: number): Arr.NonEmptyReadonlyArray<Row> => {
         const start = at
