@@ -9,9 +9,18 @@
  * Table k sits at offset 256 * k: entry n is the CRC of byte n followed by
  * k zero bytes. Table 0 is the classic byte table. Sixteen bytes are folded
  * per step: byte j of a block goes through table 15 - j.
+ *
+ * The entries are kept as signed 32-bit integers (the same bits): the
+ * folding only XORs and shifts them, and a load from an `Int32Array` is
+ * always a 32-bit integer, where a `Uint32Array` entry of 2^31 or more is
+ * not. Bun (JavaScriptCore) speculates on that: with a
+ * `Uint32Array` the loop often stayed slow, from as fast as four bytes per
+ * step to 8 times slower (a 110 MB part: 79 to 661 ms in Bun, against a
+ * steady 43 with an `Int32Array`). Firefox runs it twice as fast too;
+ * Node, Chromium and Bun's best case are unchanged.
  */
 const T = (() => {
-  const t = new Uint32Array(16 * 256)
+  const t = new Int32Array(16 * 256)
   // progress: n increases up to 256; k up to 8
   for (let n = 0; n < 256; n++) {
     let c = n
