@@ -215,6 +215,16 @@ describe("xlsx cell path", () => {
     ])
   })
 
+  it("leaves a cell with an attribute it can't take, even in a piece that starts inside a tag", () => {
+    // the second piece starts with the rest of A1's <f> tag, which looks like
+    // an attribute and an end: a scan that went back there would read B1 wrongly
+    const head = sheet(`<row r="1"><c r="A1"><f`).slice(0, -"</sheetData></worksheet>".length)
+    const rest = ` s="1"></f><v>2</v></c><c r="B1"><f a&b="1">X</f><v>3</v></c></row>` +
+      Array.from({ length: 3 }, (_, k) => `<row r="${k + 2}"><c r="A${k + 2}"><v>${k}</v></c></row>`).join("") + "</sheetData></worksheet>"
+    const { error } = same([head, rest])
+    expect(error).toMatchObject({ _tag: "MalformedFile" })
+  })
+
   it("reads prefixed cells whole, and rows without a number, numbered by their first cell", () => {
     const xml = `<x:worksheet xmlns:x="urn:x"><x:sheetData><x:row><x:c r="B4" t="s"><x:v>0</x:v></x:c><x:c><x:v>1</x:v></x:c></x:row>` +
       `<x:row><x:c t="str"><x:v>a &amp; b</x:v></x:c></x:row></x:sheetData></x:worksheet>`
