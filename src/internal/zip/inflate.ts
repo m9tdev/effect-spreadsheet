@@ -200,9 +200,9 @@ export const nodeZlib = (runtime: Runtime): NodeZlib | undefined => {
   const proc = runtime.process
   if (proc === undefined || runtime.Deno !== undefined) return undefined
   if (typeof proc.versions?.node !== "string" || proc.versions.bun !== undefined) return undefined
-  if (typeof proc.getBuiltinModule !== "function") return undefined
   try {
-    const zlib = proc.getBuiltinModule("node:zlib") as Partial<NodeZlib> | undefined
+    // throws where there is no getBuiltinModule
+    const zlib = proc.getBuiltinModule!("node:zlib") as Partial<NodeZlib> | undefined
     return typeof zlib?.inflateRawSync === "function" ? zlib as NodeZlib : undefined
   } catch {
     return undefined

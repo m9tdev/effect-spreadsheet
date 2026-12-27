@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
+  inflateRawDefault,
   type Inflater,
   inflateRawWeb,
   inflateRawWith,
@@ -105,6 +106,15 @@ describe("Node's zlib for small entries", () => {
     const got = await drain(inflateRawWith(zlib!)(compressed, data.length))
     expect(streams()).toBe(0)
     expect(got).toEqual(expected)
+    expect(concat(got.chunks)).toEqual(data)
+  })
+
+  it("is what the default inflate uses in Node", async () => {
+    const data = text(5000)
+    const compressed = await deflateRaw(data)
+    const streams = countStreams()
+    const got = await drain(inflateRawDefault(compressed, data.length))
+    expect(streams()).toBe(0)
     expect(concat(got.chunks)).toEqual(data)
   })
 
