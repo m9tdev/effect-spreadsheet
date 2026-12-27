@@ -191,12 +191,13 @@ let lastTable: ReadonlyArray<number> | undefined
 
 /**
  * The shortest string of code-page bytes `codePageText` hands to the
- * decoder rather than putting it together from its byte table: a
- * `TextDecoder` call costs about half a microsecond for a short string of
- * a single-byte code page with a byte past ASCII, many times a table
- * lookup per byte and `String.fromCharCode`.
+ * decoder rather than putting it together from its byte table: in Node and
+ * Deno a `TextDecoder` call costs 0.2 to 0.5 microseconds for a short
+ * string of a single-byte code page, several times a table lookup per byte
+ * and `String.fromCharCode`. In Bun every string goes to the decoder, as
+ * Bun's is faster than the table there.
  */
-const DECODER_BYTES = 64
+const DECODER_BYTES = (globalThis as { readonly Bun?: unknown }).Bun === undefined ? 64 : 0
 
 /** The character codes of one short string, by its length, as `decodeWide` keeps them: each overwritten whole before use. */
 const codesByLength: Array<Array<number> | undefined> = []
