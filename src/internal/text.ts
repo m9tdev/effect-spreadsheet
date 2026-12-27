@@ -235,11 +235,16 @@ export class TextInput<E = never> {
   /** The last (at most 3) bytes given to the chosen decoder, a byte-order mark left out: where a UTF-8 sequence cut at a chunk's end starts. */
   private tail: Uint8Array = new Uint8Array(0)
 
-  constructor(options: Detect & OnInvalid<E>) {
+  /** Whether text is handed on as a copy: see {@link copiesDecoded}. */
+  private readonly copy: boolean
+
+  /** `copy` defaults to what {@link copiesDecoded} says about this runtime. */
+  constructor(options: Detect & OnInvalid<E> & { readonly copy?: boolean }) {
     this.detect = options.detect === "bom-only"
       ? { detect: "bom-only", encoding: options.encoding }
       : { detect: "bom-utf16-utf8-1252" }
     this.onInvalid = options.fatal ? { fatal: true, invalid: options.invalid } : { fatal: false }
+    this.copy = options.copy ?? COPY_DECODED
   }
 
   /** Decodes a chunk: the text available so far, or the error for invalid bytes. */
@@ -254,10 +259,15 @@ export class TextInput<E = never> {
 
   private result(out: Result.Result<string, Invalid>): Result.Result<string, E> {
     const onInvalid = this.onInvalid
+    if (Result.isSuccess(out)) {
+      return this.copy && out.success.length >= 2
+        ? Result.succeed(flatCopy(out.success))
+        : out as Result.Result<string, never>
+    }
     // only a fatal decoder fails
-    return Result.isSuccess(out) || !onInvalid.fatal
-      ? out as Result.Result<string, never>
-      : Result.fail(onInvalid.invalid(out.failure.offset, out.failure.before))
+    return onInvalid.fatal
+      ? Result.fail(onInvalid.invalid(out.failure.offset, out.failure.before))
+      : out as Result.Result<string, never>
   }
 
   private step(bytes: Uint8Array, last: boolean): Result.Result<string, Invalid> {
@@ -406,6 +416,38 @@ export class TextInput<E = never> {
 }
 
 const EMPTY = new Uint8Array(0)
+
+/**
+ * Whether a runtime whose `navigator.userAgent` is `userAgent` gets the
+ * decoded text as a copy made in JavaScript: only Chromium-based browsers
+ * (Chrome, Edge, Opera, Samsung Internet, Android WebView, Electron), whose
+ * user agent names "Chrome/".
+ *
+ * There, `TextDecoder` returns a string that points at the browser's own
+ * buffer (a V8 external string), and the tokenizers' `charCodeAt` reads it
+ * about 7 times slower than a string made in JavaScript: about 5.9 against
+ * 0.8 ns per character over a 64 KiB piece. They read most characters of
+ * each piece, so the copy, about 3 µs per 64 KiB piece, makes CSV and XLSX
+ * reads there 4 to 16% faster (where they skip a long run with `indexOf`,
+ * the copy is pure cost: a few ms per 20 MB). Node and Bun read decoded
+ * strings as fast as any, and Firefox gains nothing from a copy that costs
+ * it over 10 times as much, so elsewhere a copy would only cost time.
+ *
+ * Nothing a script can see tells such a string apart, and no copy is cheap
+ * in every engine, hence the user agent. A browser that hides "Chrome/"
+ * misses the gain and reads as before; one that names it falsely gets the
+ * same text, at the cost of the copy.
+ */
+export const copiesDecoded = (userAgent: unknown): boolean => typeof userAgent === "string" && userAgent.includes("Chrome/")
+
+const COPY_DECODED = copiesDecoded((globalThis as { readonly navigator?: { readonly userAgent?: unknown } }).navigator?.userAgent)
+
+/**
+ * A flat copy of `text` (at least 2 characters long): a join of two parts
+ * writes both into one new string. A join of one part hands back the same
+ * string, and `+` makes a pair of the parts that V8 reads more slowly.
+ */
+const flatCopy = (text: string): string => [text.slice(0, 1), text.slice(1)].join("")
 
 /**
  * The bytes of the UTF-8 sequence that valid UTF-8 ending in `tail` (its
