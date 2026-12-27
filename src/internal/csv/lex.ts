@@ -124,6 +124,7 @@ export interface FieldSink {
  */
 export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink, to: number = s.length): number => {
   const n = to
+  const len = s.length
   let i = from
   // the state in locals while lexing (the hot loop), written back at the end
   let mode: Mode = state.mode
@@ -174,11 +175,13 @@ export const lexFields = (s: string, from: number, state: LexState, ends: FieldE
     if (mode !== Mode.QuoteInQuoted) {
       mode = Mode.Unquoted
       let j = i
-      // progress: j increases up to n
-      for (; j < n; j++) {
+      // progress: j increases up to the end of `s`, past `to` only within
+      // this field (bounded by `s.length`, the loop's reads need no bounds check)
+      for (; j < len; j++) {
         if (ends[s.charCodeAt(j)] !== 0) break
       }
-      if (j === n) {
+      if (j >= n) {
+        j = n
         // the field goes on in the next piece
         if (j > i) {
           started = true
