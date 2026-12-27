@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { Effect, Exit, Fiber, Stream } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Cell from "../src/Cell.ts"
-import { readString, type Text, textDecoder } from "../src/internal/xls/fields.ts"
+import { codepageLabel, readString, type Text, textDecoder } from "../src/internal/xls/fields.ts"
 import { BATCH_BYTES, readGlobals } from "../src/internal/xls/globals.ts"
 import { BATCH_RECORDS } from "../src/internal/xls/sheet.ts"
 import * as Spreadsheet from "../src/Spreadsheet.ts"
@@ -402,6 +402,34 @@ describe("xls globals: text decoders and containers", () => {
     })
     const wb = await read({ biff: 5, globals: [X.codepage(932)], sheets: [{ name: "x", name5: [0x82, 0xA0], records: [] }] })
     expect(wb.sheets[0]!.name).toBe("\u201A\u00A0")
+  })
+
+  it("BIFF5 strings, short and long, read as the code page's decoder reads them, in every code page", () => {
+    const pages = [874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258, 866, 20866, 21866, 10000, 932, 936, 949, 950, 65001, 1200]
+    for (let p = 28591; p <= 28606; p++) pages.push(p)
+    for (const page of pages) {
+      const decoder = textDecoder(codepageLabel(page))
+      const text: Text = { biff8: false, decoder, maxLength: 1000 }
+      const oracle = new TextDecoder(decoder.encoding)
+      // every byte value, in strings of 0 to 80 bytes
+      let at = 0
+      // progress: at increases by length + 1 up to past 256 x 3
+      for (let length = 0; at < 256 * 3; length = (length + 7) % 81) {
+        const bytes = Array.from({ length }, (_, k) => (at + 37 * k) & 0xFF)
+        const data = new Uint8Array(X.string5(bytes, 2))
+        expect(readString(data, 0, text, 2), `${page}: ${bytes.join(",")}`).toEqual({ _tag: "Ok", value: oracle.decode(new Uint8Array(bytes)), end: data.length })
+        at += length + 1
+      }
+      // two-byte characters of the multibyte code pages (a lead byte, then a trail byte)
+      // progress: lead increases up to 0xFF
+      for (let lead = 0x80; lead <= 0xFF; lead++) {
+        for (const trail of [0x40, 0x81, 0xA0, 0xA1, 0xA9]) {
+          const bytes = [lead, trail, 0x41, lead, trail]
+          const data = new Uint8Array(X.string5(bytes, 2))
+          expect(readString(data, 0, text, 2), `${page}: ${bytes.join(",")}`).toEqual({ _tag: "Ok", value: oracle.decode(new Uint8Array(bytes)), end: data.length })
+        }
+      }
+    }
   })
 
   it("CODEPAGE 28602 (no such ISO-8859 part) reads as windows-1252", async () => {
