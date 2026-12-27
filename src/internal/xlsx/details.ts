@@ -112,7 +112,8 @@ export const sheetDetails = (
     const runs = runsFit(limits)
     // the rows reader's table, so a part the rows fail on as malformed fails here too
     const handler = rulesHandler(sheetRules(part, {
-      // rows and cells aren't layout: runs of them are passed over (see RUNS)
+      // rows and cells aren't layout: runs of them are passed over (see
+      // RUNS): a rule on a row or a cell here must be matched there
       ...(runs
         ? {
           sheetData: { open: (_, element) => element.skipRuns(RUNS.rows) },

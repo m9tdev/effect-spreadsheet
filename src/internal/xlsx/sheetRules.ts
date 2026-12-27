@@ -27,10 +27,16 @@
  * - An `<extLst>` is skipped whole, wherever it is: in the worksheet, a row,
  *   a cell or an inline string. Each opaque element needs its own path to it.
  *
- * The layout pass passes over runs of rows and cells by a pattern, without
- * their events (`RUNS` in details.ts): a rule added here that the layout
- * pass would run on a row or a cell (a rule of its own, or a forbidden
- * nesting) must be matched there.
+ * The layout pass passes over runs of rows (in the sheet data) and of
+ * cells (in a row) by a pattern, without their events (`RUNS` in
+ * details.ts). So a change here that the layout pass would see inside a
+ * run must be matched there: a nesting forbidden among rows or cells, a
+ * rule with an effect on a row or a cell, or a rule on a cell's content
+ * once the pass reads cells (it skips them now, so their content gives it
+ * no events, and a nesting forbidden inside a cell isn't checked there).
+ * test/xlsx-details-runs.test.ts reads parts with and without the runs and
+ * fails on such a change; skip and opaque paths don't change what a run
+ * holds (rows, cells, `<f>`, `<v>`, `<is><t>`: no layout element).
  *
  * @internal
  */
@@ -67,6 +73,7 @@ export interface SheetPass {
 /** The rules a pass over worksheet `part` reads it with: the shared table, with the pass's rules. */
 export const sheetRules = (part: string, pass: SheetPass): XmlRules => ({
   malformed: (reason): SpreadsheetError => malformed(reason, part),
+  // a nesting forbidden inside the sheet data or a row: see RUNS in details.ts
   forbid: {
     [`${SHEET_DATA}//sheetData`]: "<sheetData> inside a <sheetData>",
     [`${ROW}//row`]: "<row> inside a <row>"
