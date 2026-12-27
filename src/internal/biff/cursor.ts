@@ -94,9 +94,11 @@ export const WIDEN = 256
 
 /**
  * The shortest 16-bit string, in code units, that `decodeWide` hands to the
- * decoder rather than putting it together itself.
+ * decoder rather than putting it together itself. In Bun the decoder is
+ * faster than `String.fromCharCode` at every length (4 to 31 code units
+ * measured), so there every string goes to the decoder.
  */
-export const DECODER_UNITS = 32
+export const DECODER_UNITS = (globalThis as { readonly Bun?: unknown }).Bun === undefined ? 32 : 0
 
 /**
  * The code units of one short string, by its length: at most

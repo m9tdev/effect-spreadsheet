@@ -94,6 +94,21 @@ describe("short 16-bit strings", () => {
     expect(decode).toHaveBeenCalledTimes(4)
   })
 
+  it("hands every string to the decoder in Bun, where the decoder is the faster one", async () => {
+    const plain = bytesOf(unitsOf("abcd\u0430\u0431"))
+    vi.stubGlobal("Bun", {})
+    vi.resetModules()
+    try {
+      const inBun = await import("../src/internal/biff/cursor.ts")
+      const decode = vi.spyOn(inBun.utf16, "decode")
+      expect(inBun.decodeWide(plain)).toBe("abcd\u0430\u0431")
+      expect(decode).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.resetModules()
+    }
+  })
+
   it("gives the decoder's text for any code units, surrogates among them, at any offset", () => {
     const unit = fc.oneof(
       fc.integer({ min: 0, max: 0xFFFF }),
