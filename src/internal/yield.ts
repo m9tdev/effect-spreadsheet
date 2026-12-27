@@ -14,6 +14,14 @@
  * Chromium and WebKit keep 60). A scheduler the application provided itself
  * is always used as is.
  *
+ * On the main thread of a WebKit browser (Safari, every iOS browser), the
+ * yield posts a message to the window instead: a `MessageChannel` message
+ * costs about 40 µs there, against about 6 µs for `window.postMessage`
+ * (WPE WebKit 26.4 on Linux). In Chromium it is the other way round (about
+ * 3.5 µs against 7), and Firefox redraws less often during a loop of window
+ * messages, so they keep the channel. No feature tells the engines apart, so
+ * the user agent does: it names `AppleWebKit/` and not `Chrome/`.
+ *
  * @internal
  */
 import { Effect } from "effect"
@@ -54,6 +62,56 @@ export const messageChannelTask = (): PostTask => {
   }
 }
 
+/** A window, as far as {@link windowMessageTask} uses it. */
+export interface MessageWindow {
+  readonly postMessage: (message: string, targetOrigin: string) => void
+  readonly addEventListener: (type: "message", listener: (event: MessageEvent) => void, capture: boolean) => void
+}
+
+/**
+ * Posts tasks as messages to the window itself, in order. Each message
+ * carries a key of its own instance, so another copy of the library in the
+ * page keeps its messages apart. The listener is added on the first post,
+ * in the capture phase, and stops each of its own messages there, so the
+ * application's `message` listeners don't see them.
+ */
+export const windowMessageTask = (target: MessageWindow): PostTask => {
+  const key = `effect-spreadsheet:yield:${Math.random()}`
+  const queue: Array<() => void> = []
+  let listening = false
+  return (task) => {
+    if (!listening) {
+      listening = true
+      target.addEventListener("message", (event) => {
+        if (event.source !== target || event.data !== key) return
+        event.stopImmediatePropagation()
+        // one message per queued task, so each message runs exactly one
+        queue.shift()?.()
+      }, true)
+    }
+    queue.push(task)
+    target.postMessage(key, "*")
+  }
+}
+
+/**
+ * Whether the runtime is the main thread of a WebKit browser, where a
+ * window message is cheaper than a `MessageChannel` one: it has a window
+ * that is itself, and its user agent names `AppleWebKit/` but not
+ * `Chrome/` (Chromium names both).
+ */
+export const isWebKitWindow = (runtime: {
+  readonly window?: unknown
+  readonly postMessage?: unknown
+  readonly addEventListener?: unknown
+  readonly navigator?: { readonly userAgent?: unknown }
+}): boolean => {
+  const agent = runtime.navigator?.userAgent
+  return runtime.window === runtime && typeof runtime.postMessage === "function" &&
+    typeof runtime.addEventListener === "function" && typeof agent === "string" &&
+    agent.includes("AppleWebKit/") && !agent.includes("Chrome/")
+}
+
 /** What Effect's default scheduler resumes fibers with: `setImmediate`, or `setTimeout(0)` without it. */
 const DEFAULT_SET_IMMEDIATE = new Scheduler.MixedScheduler().setImmediate
 
@@ -81,16 +139,23 @@ export const yieldThrough = (post: PostTask): Effect.Effect<void> => {
 
 /**
  * Picks the yield for a runtime: `Effect.yieldNow` where Effect already
- * resumes through `setImmediate`, or where there is no `MessageChannel`;
- * else a yield through a `MessageChannel`.
+ * resumes through `setImmediate`; a yield through window messages on the
+ * main thread of a WebKit browser; else a yield through a `MessageChannel`,
+ * or `Effect.yieldNow` where there is none.
  */
-export const yieldFor = (runtime: { readonly setImmediate?: unknown; readonly MessageChannel?: unknown }): Effect.Effect<void> =>
-  typeof runtime.setImmediate === "function" || typeof runtime.MessageChannel !== "function"
+export const yieldFor = (
+  runtime: Parameters<typeof isWebKitWindow>[0] & { readonly setImmediate?: unknown; readonly MessageChannel?: unknown }
+): Effect.Effect<void> =>
+  typeof runtime.setImmediate === "function"
+    ? Effect.yieldNow
+    : isWebKitWindow(runtime)
+    ? yieldThrough(windowMessageTask(runtime as unknown as MessageWindow))
+    : typeof runtime.MessageChannel !== "function"
     ? Effect.yieldNow
     : yieldThrough(messageChannelTask())
 
 /** This runtime's yield. */
-const runtimeYield: Effect.Effect<void> = yieldFor(globalThis)
+const runtimeYield: Effect.Effect<void> = yieldFor(globalThis as Parameters<typeof yieldFor>[0])
 
 /**
  * The yield every reader uses (instead of `Effect.yieldNow`): it tells the
