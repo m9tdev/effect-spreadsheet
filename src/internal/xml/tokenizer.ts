@@ -67,7 +67,9 @@
  * taking its events; it gives up on anything else, before any change, and
  * the tokenizer then reads the child as usual. It reads only what the
  * tokenizer would read without an error or a limit, and the tokenizer
- * counts the same work for it.
+ * counts the same work for it. In the same way, it may read only the start
+ * tags of an element's children (`readChildTags`), handing on the
+ * attributes it reads (a worksheet's row tags, of which it reads two).
  *
  * @internal
  */
@@ -121,6 +123,16 @@ export interface XmlElement {
    * element's children are offered (the outer one keeps them).
    */
   readonly readChildren: (reader: ChildReader) => void
+  /**
+   * Offers the start tags of the element's direct children to `reader`
+   * first: at each child's '<' (a start tag, within a piece), the reader may
+   * read the start tag in place instead of the tokenizer (see
+   * `StartTagReader`); the child's content and end tag are read as usual.
+   * Ignored while another element's child start tags are offered (the
+   * outer one keeps them), and in a skipped subtree. A child whose whole
+   * element is offered to a `ChildReader` goes to that one first.
+   */
+  readonly readChildTags: (reader: StartTagReader) => void
 }
 
 /**
@@ -137,6 +149,27 @@ export interface XmlElement {
  * as if the tokenizer had read the child.
  */
 export type ChildReader = (piece: string, at: number, scope: ChildScope) => number
+
+/**
+ * Reads the start tag of one child element in place, from `piece[at]`, its
+ * '<', all of it within the piece: returns the position after its '>', and
+ * sets `attributes`; or returns -1, having changed nothing, and the
+ * tokenizer reads the tag as usual. The tokenizer then opens the element
+ * as it would have, with those attributes, and reads its content.
+ *
+ * It must take only a start tag the tokenizer's fast path reads without
+ * an error or a limit (within `scope`'s tag length, attributes and depth,
+ * a well-formed name and attributes, values that need no decoding or
+ * normalizing), and leave anything that binds a namespace prefix
+ * (`xmlns`). `attributes` holds the ones the handler reads, with their
+ * values as written; it may leave out those the handler doesn't read.
+ * Then the events, errors and work are the same as if the tokenizer had
+ * read the tag. (`scope.tags` is not used.)
+ */
+export interface StartTagReader {
+  read(piece: string, at: number, scope: ChildScope): number
+  readonly attributes: XmlAttributes
+}
 
 /** What a child reader is told of the tokenizer's bounds, and tells it back. */
 export interface ChildScope {
@@ -425,6 +458,12 @@ export class XmlTokenizer implements XmlElement {
   private scope: { -readonly [K in keyof ChildScope]: ChildScope[K] } | undefined
   /** The reader the handler's `open` asked for (undefined outside `open`). */
   private readerRequest: ChildReader | undefined
+  /** The reader of the start tags of an element's children (`readChildTags`), its depth (-1: none), and the one `open` asked for. */
+  private tagReader: StartTagReader | undefined
+  private tagReaderAt = -1
+  private tagReaderRequest: StartTagReader | undefined
+  /** The element name of the start tag read last by the start-tag reader. */
+  private tagName: Name | undefined
   /** Characters fed before the current piece. */
   private consumed = 0
   /** Offset of the current markup's '<' (for errors). */
@@ -469,6 +508,10 @@ export class XmlTokenizer implements XmlElement {
 
   readChildren(reader: ChildReader): void {
     this.readerRequest = reader
+  }
+
+  readChildTags(reader: StartTagReader): void {
+    this.tagReaderRequest = reader
   }
 
   /** Hands the piece's work to the meter. */
@@ -523,6 +566,18 @@ export class XmlTokenizer implements XmlElement {
               const read = this.readChild(chunk, lt)
               if (read >= 0) {
                 // (read is past the child's '>', so i moves forward)
+                i = read
+                continue
+              }
+            }
+            if (this.tagReaderAt === this.stack.length && first !== 0x2F) {
+              const read = this.readTag(chunk, lt)
+              if (read !== -1) {
+                if (typeof read !== "number") {
+                  error = read
+                  break
+                }
+                // (read is past the tag's '>', so i moves forward)
                 i = read
                 continue
               }
@@ -1056,6 +1111,40 @@ export class XmlTokenizer implements XmlElement {
     return end
   }
 
+  /**
+   * Offers the start tag at `chunk[lt]` (its '<') to the start-tag reader:
+   * the position after it, or the handler's error, as the fast path gives
+   * them; or -1 if the reader leaves it. The work counted is the fast
+   * path's.
+   */
+  private readTag(chunk: string, lt: number): Scanned | -1 {
+    const scope = this.scope!
+    scope.depthLeft = this.limits.maxXmlDepth - this.stack.length
+    const reader = this.tagReader!
+    const end = reader.read(chunk, lt, scope)
+    if (end < 0) return -1
+    // the name: the last one read this way if it is there again, else up to
+    // a space, '/' or '>' (the reader took a well-formed one)
+    let element = this.tagName
+    const after = element === undefined ? NaN : chunk.charCodeAt(lt + 1 + element.qname.length)
+    if (element === undefined || !(after === 0x20 || after === 0x3E || after === 0x2F) || !sameAt(chunk, lt + 1, element.qname)) {
+      let p = lt + 1
+      // progress: p increases up to end
+      while (p < end) {
+        const c = chunk.charCodeAt(p)
+        if (c === 0x3E || c === 0x2F || isSpace(c)) break
+        p++
+      }
+      element = this.elementName(chunk, lt + 1, p)
+      if (element === undefined) return -1
+      this.tagName = element
+    }
+    // the work the general scan counts: the scan to the '>', then the tag again
+    this.work += 2 * (end - 1 - (lt + 1)) + 1
+    this.fastTags++
+    return this.openElement(element, reader.attributes, chunk.charCodeAt(end - 2) === 0x2F) ?? end
+  }
+
   /** The bounds a child reader gets: those of the fast paths. Made once, when a reader is first asked for. */
   private childScope(): NonNullable<XmlTokenizer["scope"]> {
     return (this.scope ??= {
@@ -1081,7 +1170,14 @@ export class XmlTokenizer implements XmlElement {
       this.request = "none"
       const reader = this.readerRequest
       this.readerRequest = undefined
+      const tagReader = this.tagReaderRequest
+      this.tagReaderRequest = undefined
       if (error !== undefined) return error
+      if (tagReader !== undefined && request !== "skip" && !selfClosing && this.tagReaderAt < 0) {
+        this.childScope()
+        this.tagReader = tagReader
+        this.tagReaderAt = this.stack.length
+      }
       if (request === "skip") this.skipAt = this.stack.length
       else if (request === "collect" && this.collectAt === 0 && this.omitAt === 0) {
         this.collectAt = this.stack.length
@@ -1145,6 +1241,10 @@ export class XmlTokenizer implements XmlElement {
     if (depth === this.readerAt) {
       this.readerAt = -1
       this.reader = undefined
+    }
+    if (depth === this.tagReaderAt) {
+      this.tagReaderAt = -1
+      this.tagReader = undefined
     }
     let text: string | undefined
     if (depth === this.collectAt) {
