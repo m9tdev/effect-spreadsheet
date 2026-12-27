@@ -1,6 +1,16 @@
 import { assert, describe, it } from "@effect/vitest"
 import fc from "fast-check"
-import { fieldEnds, fieldEndsOf, type FieldSink, lexFields, type LexState, lexState, Mode } from "../src/internal/csv/lex.ts"
+import {
+  FieldEndSearch,
+  fieldEnds,
+  fieldEndsOf,
+  type FieldSink,
+  lexFields,
+  lexFieldsSearching,
+  type LexState,
+  lexState,
+  Mode
+} from "../src/internal/csv/lex.ts"
 import { guessDelimiter } from "../src/internal/csv/sniff.ts"
 
 type Event =
@@ -57,15 +67,42 @@ class Recorder implements FieldSink {
   }
 }
 
-/** Lexes the pieces in order with one state; returns the events and the state. */
-const lex = (pieces: ReadonlyArray<string>, delimiters: ReadonlyArray<string> = [","], sink = new Recorder()) => {
+/**
+ * Lexes the pieces in order with one state; returns the events and the
+ * state. `search`: lex with `lexFieldsSearching`, which finds the ends of
+ * fields by searching for the first delimiter.
+ */
+const lex = (
+  pieces: ReadonlyArray<string>,
+  delimiters: ReadonlyArray<string> = [","],
+  sink = new Recorder(),
+  search = false
+) => {
   const state = lexState()
   const ends = fieldEnds(delimiters.map((d) => d.charCodeAt(0)))
+  // one search for all pieces, begun before each, as the parser uses it
+  const fieldEnd = new FieldEndSearch(delimiters[0] ?? ",")
   for (const piece of pieces) {
-    lexFields(piece, 0, state, ends, sink)
+    fieldEnd.begin()
+    if (search) lexFieldsSearching(piece, 0, state, ends, sink, fieldEnd)
+    else lexFields(piece, 0, state, ends, sink)
     sink.offset += piece.length
   }
   return { events: sink.events, state, open: sink.field }
+}
+
+/** `text` cut at the given points (taken modulo its length + 1). */
+const cutAt = (text: string, cuts: ReadonlyArray<number>): Array<string> => {
+  const points = [...new Set(cuts.map((c) => c % (text.length + 1)))].sort((a, b) => a - b)
+  const pieces: Array<string> = []
+  let at = 0
+  // progress: one cut point per iteration
+  for (const p of points) {
+    pieces.push(text.slice(at, p))
+    at = p
+  }
+  pieces.push(text.slice(at))
+  return pieces
 }
 
 describe("csv lexer", () => {
@@ -208,20 +245,40 @@ describe("csv lexer", () => {
         fc.array(alphabet, { maxLength: 60 }).map((xs) => xs.join("")),
         fc.array(fc.nat(), { maxLength: 8 }),
         (text, cuts) => {
-          const points = [...new Set(cuts.map((c) => c % (text.length + 1)))].sort((a, b) => a - b)
-          const pieces: Array<string> = []
-          let at = 0
-          // progress: one cut point per iteration
-          for (const p of points) {
-            pieces.push(text.slice(at, p))
-            at = p
-          }
-          pieces.push(text.slice(at))
-          assert.deepStrictEqual(lex(pieces, [",", ";"]), lex([text], [",", ";"]))
+          assert.deepStrictEqual(lex(cutAt(text, cuts), [",", ";"]), lex([text], [",", ";"]))
         }
       ),
       { numRuns: 2000 }
     )
+  })
+
+  it("finding field ends by search gives the same fields, records and state as reading every character", () => {
+    // long runs and empty fields, CR, LF and CRLF in any mix; `;` is text here
+    const alphabet = fc.constantFrom("a", "é", "😀", "abcdefghijklmnopqrstuvwxyz", ",", ";", '"', '""', "\r", "\n", "\r\n", " ")
+    fc.assert(
+      fc.property(
+        fc.array(alphabet, { maxLength: 200 }).map((xs) => xs.join("")),
+        fc.array(fc.nat(), { maxLength: 8 }),
+        (text, cuts) => {
+          const pieces = cutAt(text, cuts)
+          assert.deepStrictEqual(lex(pieces, [","], new Recorder(), true), lex(pieces, [","]))
+        }
+      ),
+      { numRuns: 3000 }
+    )
+  })
+
+  it("searches find each delimiter, CR and LF after long and short fields alike", () => {
+    // long fields, short ones and empty ones, after CRLF, CR and LF
+    const long = "x".repeat(40)
+    const text = `${Array(16).fill(long).join(",")}\r\n${"a,".repeat(20)}b\r${long};${long}\n,,${long}`
+    const searched = lex([text], [","], new Recorder(), true)
+    assert.deepStrictEqual(searched, lex([text], [","]))
+    const fields = searched.events.filter((e) => e[0] === "field")
+    assert.strictEqual(fields.length, 16 + 21 + 1 + 2)
+    assert.deepStrictEqual(fields[15], ["field", long, "\r"])
+    assert.deepStrictEqual(fields[37], ["field", `${long};${long}`, "\n"])
+    assert.strictEqual(searched.open, long)
   })
 })
 

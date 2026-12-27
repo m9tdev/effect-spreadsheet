@@ -23,7 +23,16 @@ import * as Cell from "../../Cell.ts"
 import { LimitExceeded, MalformedFile, type SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { Row } from "../../Workbook.ts"
-import { type FieldEnds, fieldEndsOf, type FieldSink, lexFields, type LexState, Mode } from "./lex.ts"
+import {
+  type FieldEnds,
+  FieldEndSearch,
+  fieldEndsOf,
+  type FieldSink,
+  lexFields,
+  lexFieldsSearching,
+  type LexState,
+  Mode
+} from "./lex.ts"
 import { isDelimiter } from "./options.ts"
 import { guessDelimiter, SNIFF_CHARS } from "./sniff.ts"
 
@@ -131,6 +140,16 @@ export class CsvParser {
 }
 
 /**
+ * Characters per search from which the parser lexes a piece by searching
+ * for field ends with `indexOf` rather than reading every character. A
+ * search costs about as much as reading 4 characters one by one in V8, and
+ * up to 10 in Firefox and JavaScriptCore; after that it goes many times
+ * faster. Empty and quoted fields cost the same either way. Each piece is
+ * lexed the way the piece before it calls for (the first one by reading).
+ */
+const SEARCH_CHARS = 6
+
+/**
  * Splits text into rows once the delimiter is known: a `FieldSink` that
  * builds cells and rows from the shared lexer. Each step returns the error
  * that stops tokenizing, or undefined to go on; after an error the
@@ -138,6 +157,19 @@ export class CsvParser {
  */
 class Tokenizer implements FieldSink, LexState {
   private readonly ends: FieldEnds
+  private readonly delimiter: number
+  /** Finds the ends of fields by search, for pieces lexed that way: made for the first. */
+  private endSearch: FieldEndSearch | undefined = undefined
+  /** Whether the next piece is lexed by searching for field ends (see `SEARCH_CHARS`). */
+  private search = false
+  /**
+   * The characters the lexer handed on in parts before a field's end (the
+   * text of quoted fields, mostly), which it found without reading or
+   * searching for a field's end.
+   */
+  private textChars = 0
+  /** The fields of the rows so far, empty ones included. */
+  private fields = 0
   /** Characters skipped before the first piece (a `sep=` line). */
   readonly start: number
 
@@ -163,6 +195,7 @@ class Tokenizer implements FieldSink, LexState {
   constructor(options: ParserOptions, delimiter: number, start: number) {
     this.options = options
     this.ends = fieldEndsOf(delimiter)
+    this.delimiter = delimiter
     this.start = start
   }
 
@@ -181,6 +214,7 @@ class Tokenizer implements FieldSink, LexState {
 
   text(s: string, from: number, to: number): boolean {
     this.field += s.slice(from, to)
+    this.textChars += to - from
     const max = this.options.limits.maxStringLength
     return this.field.length > max
       ? this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: this.field.length }))
@@ -223,6 +257,7 @@ class Tokenizer implements FieldSink, LexState {
     this.out.push({ index, hidden: false, cells: this.cells })
     this.rowIndex = index + 1
     this.cells = []
+    this.fields += this.column
     this.column = 0
     return true
   }
@@ -244,7 +279,23 @@ class Tokenizer implements FieldSink, LexState {
    * stops at the first error and returns it.
    */
   parse(s: string, from: number): SpreadsheetError | undefined {
-    lexFields(s, from, this, this.ends, this)
+    const cells = this.cellCount
+    const textChars = this.textChars
+    const rowIndex = this.rowIndex
+    const fields = this.fields
+    if (this.search) {
+      const search = this.endSearch ??= new FieldEndSearch(String.fromCharCode(this.delimiter))
+      search.begin()
+      lexFieldsSearching(s, from, this, this.ends, this, search)
+    } else {
+      lexFields(s, from, this, this.ends, this)
+    }
+    // The next piece is searched if this one's characters outside quotes,
+    // field ends not counted, were enough per search: a cell takes at most
+    // one, and a row up to two (its LF and CR). An empty field takes none
+    // either way.
+    const scanned = s.length - from - (this.textChars - textChars) - (this.fields - fields)
+    this.search = scanned >= SEARCH_CHARS * (this.cellCount - cells + 2 * (this.rowIndex - rowIndex))
     this.consumed += s.length
     return this.error
   }
