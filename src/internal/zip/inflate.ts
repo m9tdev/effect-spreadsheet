@@ -1,7 +1,9 @@
 /**
  * Raw-deflate decompression behind one small interface, so another
  * implementation (e.g. a TypeScript inflate) can replace the default one.
- * The default uses the web-standard `DecompressionStream("deflate-raw")`.
+ * The default uses the web-standard `DecompressionStream("deflate-raw")`;
+ * in Node, small entries are inflated by Node's own zlib in one call
+ * instead (see `inflateRawDefault`).
  *
  * @internal
  */
@@ -18,8 +20,13 @@ export interface Inflater {
   readonly cancel: () => void
 }
 
-/** Creates an `Inflater` for one compressed buffer. */
-export type InflateRaw = (compressed: Uint8Array) => Inflater
+/**
+ * Creates an `Inflater` for one compressed buffer. `size` is the size its
+ * zip directory declares for the inflated entry, when the caller has one;
+ * an implementation may only use it to choose how to inflate, never to
+ * change the result.
+ */
+export type InflateRaw = (compressed: Uint8Array, size?: number) => Inflater
 
 /**
  * Compressed bytes are handed to the decompressor in slices of this size;
@@ -162,4 +169,126 @@ export const inflateRawWeb: InflateRaw = (compressed) => {
       notifyPump()
     }
   }
+}
+
+/** The part of Node's zlib that `inflateRawWith` uses. */
+export interface NodeZlib {
+  readonly inflateRawSync: (
+    data: Uint8Array,
+    options: { readonly maxOutputLength: number; readonly info: true }
+  ) => { readonly buffer: Uint8Array; readonly engine: { readonly bytesWritten: number } }
+}
+
+/** What `nodeZlib` looks at: the global object, or a stand-in in tests. */
+export interface Runtime {
+  readonly process?: {
+    readonly versions?: { readonly node?: unknown; readonly bun?: unknown } | undefined
+    readonly getBuiltinModule?: ((id: string) => unknown) | undefined
+  } | undefined
+  readonly Deno?: unknown
+}
+
+/**
+ * Node's own zlib, or `undefined` in any other runtime and in Node versions
+ * without `process.getBuiltinModule` (before 22.3 and 20.16). Reached
+ * through that call rather than an import, so the library still imports
+ * nothing from `node:` and bundles for browsers don't pull zlib in. Bun
+ * and Deno also have one, but their `DecompressionStream` costs only a few
+ * µs per entry and hands out chunks of other sizes, so they keep it.
+ */
+export const nodeZlib = (runtime: Runtime): NodeZlib | undefined => {
+  const proc = runtime.process
+  if (proc === undefined || runtime.Deno !== undefined) return undefined
+  if (typeof proc.versions?.node !== "string" || proc.versions.bun !== undefined) return undefined
+  if (typeof proc.getBuiltinModule !== "function") return undefined
+  try {
+    const zlib = proc.getBuiltinModule("node:zlib") as Partial<NodeZlib> | undefined
+    return typeof zlib?.inflateRawSync === "function" ? zlib as NodeZlib : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Entries whose declared size is at most this, and whose compressed data
+ * fits in one `FEED_BYTES` slice, are inflated by Node's zlib in one call.
+ * That call blocks the thread, so the bound keeps it to a fraction of a
+ * millisecond; larger entries inflate on the thread pool while the reader
+ * parses what came out before.
+ */
+export const ONE_CALL_BYTES = 64 * 1024
+
+/**
+ * Node's `DecompressionStream` hands out its output in chunks of this size
+ * (its zlib's default chunk size), the last one shorter, for data written
+ * in one slice. The one-call inflate hands out the same chunks, so limits
+ * that count bytes chunk by chunk stop at the same byte.
+ */
+const NODE_CHUNK_BYTES = 16 * 1024
+
+/**
+ * The whole inflated entry, if `compressed` is valid deflate data with
+ * nothing after its end that inflates to exactly `size` bytes; else
+ * `undefined` (damaged or trailing data, another size). Output past `size`
+ * is never made.
+ */
+const inflateWhole = (zlib: NodeZlib, compressed: Uint8Array, size: number): Uint8Array | undefined => {
+  try {
+    const { buffer, engine } = zlib.inflateRawSync(compressed, { maxOutputLength: Math.max(1, size), info: true })
+    if (engine.bytesWritten !== compressed.length || buffer.length !== size) return undefined
+    // a plain view, not Node's Buffer, so readers see one kind of array
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.length)
+  } catch {
+    return undefined
+  }
+}
+
+/** An `Inflater` that hands out `output` in `NODE_CHUNK_BYTES` chunks. */
+const chunksOf = (output: Uint8Array): Inflater => {
+  let at = 0
+  let cancelled = false
+  return {
+    // progress: each call hands out the next chunk (at grows) or the end
+    next: async () => {
+      if (cancelled || at >= output.length) return undefined
+      const chunk = output.subarray(at, Math.min(output.length, at + NODE_CHUNK_BYTES))
+      at += chunk.length
+      return chunk
+    },
+    cancel: () => {
+      cancelled = true
+    }
+  }
+}
+
+/**
+ * Inflates an entry of known `size` up to `ONE_CALL_BYTES` with `zlib` in
+ * one call, and anything else with `inflateRawWeb`. Node's
+ * `DecompressionStream` costs about 25 µs per entry however small (its web
+ * stream adapters and a round trip to the thread pool), several times what
+ * the inflate itself takes for the small parts that make up most
+ * workbooks. The one-call inflate is only used when it gives exactly what
+ * `inflateRawWeb` would: the same bytes in the same chunks, with no error.
+ * Any doubt (damaged data, data after the deflate end, a size other than
+ * the declared one) goes to `inflateRawWeb` from the start, so errors and
+ * the output before them are the same as on every other runtime.
+ */
+export const inflateRawWith = (zlib: NodeZlib): InflateRaw => (compressed, size) => {
+  if (size !== undefined && size <= ONE_CALL_BYTES && compressed.length <= FEED_BYTES) {
+    const output = inflateWhole(zlib, compressed, size)
+    if (output !== undefined) return chunksOf(output)
+  }
+  return inflateRawWeb(compressed)
+}
+
+/** The runtime's inflate, chosen at its first use: `inflateRawWith` Node's zlib in Node, else `inflateRawWeb`. */
+let runtimeInflate: InflateRaw | undefined
+
+/** The default `InflateRaw`: in Node, small entries in one call of Node's zlib (`inflateRawWith`); else `inflateRawWeb`. */
+export const inflateRawDefault: InflateRaw = (compressed, size) => {
+  if (runtimeInflate === undefined) {
+    const zlib = nodeZlib(globalThis as Runtime)
+    runtimeInflate = zlib === undefined ? inflateRawWeb : inflateRawWith(zlib)
+  }
+  return runtimeInflate(compressed, size)
 }
