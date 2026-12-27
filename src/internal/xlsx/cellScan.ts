@@ -10,11 +10,12 @@
  * tokenizer and the rules (`ChildReader`), which then read it as usual and
  * report what is wrong:
  * - `<c>`, with a prefix or none (`<x:c>`: its children have the same one),
- *   and only `r`, `s` and `t` attributes, each at most once, written
- *   `name="value"` after a space: `r` a reference of 1 to 3 capital
- *   letters and a row number of at most 7 digits, without a leading zero;
- *   `s` a style index of 1 to 9 digits; `t` a type the reader knows. Then
- *   `/>`, or `>`, the content and `</c>`.
+ *   with attributes written `name="value"` after a space: `r`, `s` and `t`
+ *   at most once each, `r` a reference of 1 to 3 capital letters and a row
+ *   number of at most 7 digits, without a leading zero; `s` a style index
+ *   of 1 to 9 digits; `t` a type the reader knows; and others the rules
+ *   don't read (below), as the `cm` and `vm` Excel writes on dynamic-array
+ *   and in-cell picture cells. Then `/>`, or `>`, the content and `</c>`.
  * - In the content, at most one each of `<v>`, `<f>` and `<is>`, in any
  *   order, with text between them that has no `&` (the rules don't read
  *   it). `<v>` has no attributes; `<f>` may have some (the rules don't
@@ -191,6 +192,8 @@ export class CellScan {
     p++
     let seen = 0
     let count = 0
+    // the attributes the rules don't read, so far
+    let others = 0
     // progress: each iteration moves p past an attribute's closing quote, or
     // ends the loop at the tag's '>', or returns
     while (true) {
@@ -205,10 +208,11 @@ export class CellScan {
         if (p + 1 > last || piece.charCodeAt(p + 1) !== GT) return -1
         return p + 2
       }
-      if (++count > scope.attributes || piece.charCodeAt(p + 1) !== EQUALS || piece.charCodeAt(p + 2) !== QUOTE) return -1
+      if (++count > scope.attributes) return -1
       let q = p + 3
       let d = piece.charCodeAt(q)
-      if (name === 0x72) {
+      const known = piece.charCodeAt(p + 1) === EQUALS && piece.charCodeAt(p + 2) === QUOTE
+      if (known && name === 0x72) {
         // r: 1 to 3 capital letters, then 1 to 7 digits, the first not 0
         if ((seen & 1) !== 0) return -1
         seen |= 1
@@ -230,7 +234,7 @@ export class CellScan {
         if (d !== QUOTE) return -1
         this.column = column - 1
         this.row = row - 1
-      } else if (name === 0x73) {
+      } else if (known && name === 0x73) {
         // s: 1 to 9 digits
         if ((seen & 2) !== 0) return -1
         seen |= 2
@@ -243,14 +247,18 @@ export class CellScan {
         }
         if (d !== QUOTE || q === digits) return -1
         this.style = style
-      } else if (name === 0x74) {
+      } else if (known && name === 0x74) {
         if ((seen & 4) !== 0) return -1
         seen |= 4
         const type = typeAt(piece, q)
         if (type === undefined) return -1
         this.type = type
         q += type.length
-      } else return -1
+      } else {
+        // an attribute the rules don't read (as Excel's `cm` and `vm`)
+        q = this.otherAttribute(piece, p, last, others++)
+        if (q < 0) return -1
+      }
       // q is at the closing quote, which the '>' follows
       if (q >= last) return -1
       p = q + 1
@@ -328,7 +336,6 @@ export class CellScan {
    * '/' before it: an empty element), or -1.
    */
   private attributes(piece: string, p: number, last: number, scope: ChildScope): number {
-    const names = NAMES
     let count = 0
     // progress: each iteration moves p past an attribute's closing quote, or returns
     while (true) {
@@ -340,37 +347,52 @@ export class CellScan {
       const first = piece.charCodeAt(p)
       if (first === GT) return p
       if (first === SLASH) return p + 1 <= last && piece.charCodeAt(p + 1) === GT ? p + 1 : -1
-      if (!isLetter(first) || count >= scope.attributes || count >= MAX_ATTRIBUTES || piece.startsWith("xmlns", p)) return -1
-      // the name: letters and digits, one colon between them
-      const from = p
-      let colon = false
-      p++
-      // progress: p increases up to last
-      while (p <= last) {
-        const d = piece.charCodeAt(p)
-        if (d === COLON && !colon && isLetter(piece.charCodeAt(p + 1))) colon = true
-        else if (!isLetterOrDigit(d)) break
-        p++
-      }
-      if (p + 1 > last || piece.charCodeAt(p) !== EQUALS || piece.charCodeAt(p + 1) !== QUOTE) return -1
-      // given once
-      // progress: k increases up to count
-      for (let k = 0; k < count; k++) if (sameName(piece, names[2 * k]!, names[2 * k + 1]!, from, p)) return -1
-      names[2 * count] = from
-      names[2 * count + 1] = p
+      if (count >= scope.attributes) return -1
+      const close = this.otherAttribute(piece, p, last, count)
+      if (close < 0) return -1
       count++
-      // the value: no '&', up to the closing quote
-      p += 2
-      // progress: p increases up to last
-      while (p <= last) {
-        const d = piece.charCodeAt(p)
-        if (d === QUOTE) break
-        if (d === AMP) return -1
-        p++
-      }
-      if (p >= last) return -1
+      p = close + 1
+    }
+  }
+
+  /**
+   * An attribute the rules don't read, at `piece[p]` (its name's first
+   * character), its closing quote at most at `last`: `name="value"`, the
+   * name of letters and digits (and one colon), not starting with `xmlns`,
+   * not among the `index` such names read before it in the tag, and the
+   * value without `&`. The position of the closing quote (before `last`),
+   * or -1.
+   */
+  private otherAttribute(piece: string, p: number, last: number, index: number): number {
+    const names = NAMES
+    if (!isLetter(piece.charCodeAt(p)) || index >= MAX_ATTRIBUTES || piece.startsWith("xmlns", p)) return -1
+    // the name: letters and digits, one colon between them
+    const from = p
+    let colon = false
+    p++
+    // progress: p increases up to last
+    while (p <= last) {
+      const d = piece.charCodeAt(p)
+      if (d === COLON && !colon && isLetter(piece.charCodeAt(p + 1))) colon = true
+      else if (!isLetterOrDigit(d)) break
       p++
     }
+    if (p + 1 > last || piece.charCodeAt(p) !== EQUALS || piece.charCodeAt(p + 1) !== QUOTE) return -1
+    // given once
+    // progress: k increases up to index
+    for (let k = 0; k < index; k++) if (sameName(piece, names[2 * k]!, names[2 * k + 1]!, from, p)) return -1
+    names[2 * index] = from
+    names[2 * index + 1] = p
+    // the value: no '&', up to the closing quote
+    p += 2
+    // progress: p increases up to last
+    while (p <= last) {
+      const d = piece.charCodeAt(p)
+      if (d === QUOTE) break
+      if (d === AMP) return -1
+      p++
+    }
+    return p < last ? p : -1
   }
 
   /**
