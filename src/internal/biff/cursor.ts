@@ -34,6 +34,16 @@ export const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true })
 const native = new TextDecoder(new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "utf-16le" : "utf-16be", { ignoreBOM: true })
 
 /**
+ * The code units of the last run `compressed` widened, and room for more.
+ * Each run lies inside one record's data (callers pass a segment's bytes or
+ * fewer), whose length is a u16, and a string's count is a u16 too. It
+ * grows by doubling, to at most 65 535 units (128 KiB) for any run a
+ * record holds. `decode` copies the units into the new string before the
+ * call returns, so the next call can overwrite them.
+ */
+let widened = new Uint16Array(0)
+
+/**
  * "Compressed" (8-bit) characters are the low bytes of UTF-16 code units:
  * byte 0x80 is U+0080, not the windows-1252 euro sign (a TextDecoder with
  * "latin1" or "iso-8859-1" would be windows-1252, per the Encoding spec).
@@ -44,10 +54,18 @@ const native = new TextDecoder(new Uint8Array(new Uint16Array([1]).buffer)[0] ==
  * `set` and decoded as UTF-16, several times faster per byte than `apply`
  * on long runs but slower on short ones. Every code unit a byte gives is a
  * character of its own (none is a surrogate), so both give the same text.
+ *
+ * The code units go in one array reused by every call (see `widened`), not
+ * a new one per run: an array per run is garbage the size of the text
+ * twice over, held outside the JavaScript heap until a collection frees it,
+ * which on a workbook of long strings raised peak memory by more than the
+ * text itself.
  */
 export const compressed = (bytes: Uint8Array): string => {
-  if (bytes.length < WIDEN) return String.fromCharCode.apply(null, bytes as unknown as Array<number>)
-  const units = new Uint16Array(bytes.length)
+  const n = bytes.length
+  if (n < WIDEN) return String.fromCharCode.apply(null, bytes as unknown as Array<number>)
+  if (n > widened.length) widened = new Uint16Array(Math.max(n, Math.min(2 * widened.length, 0xFFFF)))
+  const units = widened.subarray(0, n)
   units.set(bytes)
   return native.decode(units)
 }
