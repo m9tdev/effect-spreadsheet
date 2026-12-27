@@ -258,6 +258,8 @@ class Tokenizer implements FieldSink, LexState {
   private error: SpreadsheetError | undefined = undefined
   /** Rows the current step takes at most. */
   private stepRows = Infinity
+  /** Where the current step stopped: its end, or after the row that ended it. */
+  private stoppedAt = 0
 
   private readonly options: ParserOptions
 
@@ -316,7 +318,7 @@ class Tokenizer implements FieldSink, LexState {
     return true
   }
 
-  endRecord(): boolean {
+  endRecord(_started: boolean, at: number): boolean {
     const index = this.rowIndex
     const maxRows = this.options.limits.maxRows
     if (index >= maxRows) {
@@ -327,7 +329,9 @@ class Tokenizer implements FieldSink, LexState {
     this.cells = []
     this.column = 0
     // false ends the step (not an error): its rows go on first
-    return this.out.length < this.stepRows
+    if (this.out.length < this.stepRows) return true
+    this.stoppedAt = at
+    return false
   }
 
   afterQuote(at: number): boolean {
@@ -350,12 +354,15 @@ class Tokenizer implements FieldSink, LexState {
   /**
    * Tokenizes a piece from `from` to `to` (the first piece starts after
    * `start`); a piece may take several calls, each going on where the last
-   * stopped. Returns where it stopped: `to`, after `rows` rows, or at the
-   * first error (then in `failure`).
+   * stopped. Returns where it stopped: `to`, or after `rows` rows. After an
+   * error (then in `failure`) it returns `to`; the tokenizer is not used
+   * again.
    */
   parse(s: string, from: number, to: number, rows: number): number {
     this.stepRows = rows
-    const at = lexFields(s, from, this, this.ends, this, to)
+    this.stoppedAt = to
+    lexFields(s, from, this, this.ends, this, to)
+    const at = this.stoppedAt
     // error offsets count from the piece's start until it is all tokenized
     if (at === s.length) this.consumed += s.length
     return at
@@ -372,7 +379,7 @@ class Tokenizer implements FieldSink, LexState {
     }
     if (!this.recordStarted) return undefined
     // endRecord's false may only end a step: the error, if any, says
-    return this.endField("", 0, 0) && this.endRecord() ? undefined : this.error
+    return this.endField("", 0, 0) && this.endRecord(true, 0) ? undefined : this.error
   }
 }
 

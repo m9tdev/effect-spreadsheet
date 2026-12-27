@@ -103,10 +103,10 @@ export interface FieldSink {
    * The record ends at the line break that ended its last field; it comes
    * once the line break is passed (both characters of a CRLF in the same
    * piece), so false here stops the lexer right after the record, at the
-   * place a later call can go on from. `started`: the record had a
-   * character before its line break.
+   * place a later call can go on from: `at`, just after the line break.
+   * `started`: the record had a character before its line break.
    */
-  endRecord(started: boolean): boolean
+  endRecord(started: boolean, at: number): boolean
   /**
    * The character at `at` of the piece follows a closing quote and is not a
    * quote, delimiter or line break. True reads it leniently: the quoted
@@ -119,10 +119,15 @@ export interface FieldSink {
  * Lexes `s` from `from` to `to` (exclusive; the end of `s` by default),
  * reporting to `sink` and keeping its place in `state` for the next piece
  * (which may be the rest of `s`). Stops at `to`, or as soon as the sink
- * returns false. Returns where it stopped: `to`, or just after the record
- * whose `endRecord` returned false.
+ * returns false; after an `endRecord` that returned false, a later call
+ * goes on from that call's `at`.
+ *
+ * The position is handed to the sink, not returned: once the lexer has seen
+ * two sinks (the delimiter guess's and the parser's), JavaScriptCore runs
+ * its field scan several times slower when `i` is still read after the
+ * loop (a read of CSV in Bun took 2.4 times as long).
  */
-export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink, to: number = s.length): number => {
+export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink, to: number = s.length): void => {
   const n = to
   const len = s.length
   let i = from
@@ -209,10 +214,9 @@ export const lexFields = (s: string, from: number, state: LexState, ends: FieldE
       if (i === n) skipLF = true
       else if (s.charCodeAt(i) === LF) i++
     }
-    if (!sink.endRecord(had)) break
+    if (!sink.endRecord(had, i)) break
   }
   state.mode = mode
   state.recordStarted = started
   state.skipLF = skipLF
-  return i
 }

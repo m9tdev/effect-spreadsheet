@@ -44,7 +44,7 @@ class Recorder implements FieldSink {
     return this.go()
   }
 
-  endRecord(started: boolean): boolean {
+  endRecord(started: boolean, _at?: number): boolean {
     const last = this.events[this.events.length - 1]
     assert.isTrue(last !== undefined && last[0] === "field" && (last[2] === "\n" || last[2] === "\r"))
     this.events.push(["record", last![2] as string, started])
@@ -252,8 +252,10 @@ describe("csv lexer", () => {
   it("a sink that stops at every record: lexing again from where it stopped gives the same fields, records and state", () => {
     // the lexer stops right after the line break (a whole CRLF when both are in the piece)
     class Pausing extends Recorder {
-      override endRecord(started: boolean): boolean {
+      next = 0
+      override endRecord(started: boolean, at: number): boolean {
         super.endRecord(started)
+        this.next = at
         return false
       }
     }
@@ -267,7 +269,10 @@ describe("csv lexer", () => {
         let calls = 0
         // progress: each call ends a record (and moves past it) or lexes to the end
         while (at < text.length) {
-          const next = lexFields(text, at, state, ends, sink)
+          // a call that ends no record lexes to the end
+          sink.next = text.length
+          lexFields(text, at, state, ends, sink)
+          const next = sink.next
           assert.isAbove(next, at)
           at = next
           calls++
