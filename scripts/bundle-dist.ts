@@ -1,31 +1,34 @@
 /**
  * Joins the JavaScript tsc wrote to `dist` into a few files: one per public
- * module (the package's entry points and the modules `index.js` re-exports)
- * plus the chunks they share, under `dist/chunks`. The code is tsc's output,
- * moved into fewer modules; `.d.ts` files stay as tsc wrote them, and the
- * source maps still lead to `src`.
+ * module (each entry point in package.json's `exports`, and each top-level
+ * module such as `Cell.js` that `index.js` re-exports) plus the chunks they
+ * share, under `dist/chunks`. The code is tsc's output, moved into fewer
+ * modules; `.d.ts` files stay as tsc wrote them, and the source maps still
+ * lead to `src`.
  *
  * Why: Node, Deno and Bun pay a fixed cost per module they load (resolve,
- * read, compile, link), about 0.2 ms each in Node, and the library has over
- * 60 modules, so an app run without a bundler pays it at every start. Each
+ * read, compile, link), about 0.16 ms each in Node, and tsc writes over 60
+ * modules, so an app run without a bundler pays it at every start. Each
  * public module stays its own file, so a bundler can still drop the ones an
  * app doesn't import (`"sideEffects": false`).
  *
- * Run: node scripts/bundle-dist.ts (after `tsc -p tsconfig.build.json`; `pnpm build` runs both)
+ * The output depends only on tsc's output: the same input gives the same
+ * files, names and hashes. Any bundler warning (a missing export, a
+ * circular import) fails the build.
+ *
+ * Run: node scripts/bundle-dist.ts [package dir, default: this repo]
+ *      after `tsc -p tsconfig.build.json`; `pnpm build` runs both. It reads
+ *      tsc's files, so run tsc again before running it a second time
+ *      (on its own output it stops with an error).
  */
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs"
+import { join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { build } from "rolldown"
 
-const root = fileURLToPath(new URL("../", import.meta.url))
+const root = resolve(process.argv[2] ?? fileURLToPath(new URL("../", import.meta.url)))
 const dist = join(root, "dist")
-
-/** The public modules, as tsc wrote them: `src/*.ts` and the per-format entry points. */
-const entries = [
-  ...readdirSync(join(root, "src")).filter((name) => name.endsWith(".ts")).map((name) => name.slice(0, -3)),
-  ...["csv", "xlsx", "xls", "xlsb"].map((format) => `${format}/index`)
-]
+const chunks = join(dist, "chunks")
 
 /** Every file under `dir`. */
 const walk = (dir: string, out: Array<string>): Array<string> => {
@@ -37,21 +40,36 @@ const walk = (dir: string, out: Array<string>): Array<string> => {
   return out
 }
 
+type Exports = Record<string, string | { readonly default?: string }>
+const exports = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { exports: Exports }).exports
+/** The public modules, by their path under `dist` without `.js`. */
+const entries = new Set([
+  ...readdirSync(dist).filter((name) => name.endsWith(".js")).map((name) => name.slice(0, -3)),
+  ...Object.values(exports).flatMap((target) => {
+    const path = typeof target === "string" ? target : target.default
+    return path?.endsWith(".js") ? [relative(dist, join(root, path)).slice(0, -3)] : []
+  })
+])
+
 const isScript = (path: string) => path.endsWith(".js") || path.endsWith(".js.map")
-rmSync(join(dist, "chunks"), { recursive: true, force: true })
+rmSync(chunks, { recursive: true, force: true })
 const tscOutput = walk(dist, []).filter(isScript)
 
 const { output } = await build({
-  input: Object.fromEntries(entries.map((name) => [name, join(dist, `${name}.js`)])),
+  cwd: root,
+  input: Object.fromEntries([...entries].sort().map((name) => [name, join(dist, `${name}.js`)])),
   external: [/^effect(\/|$)/],
   platform: "neutral",
+  onLog(level, log, handle) {
+    if (level === "warn") throw new Error(`rolldown: ${log.message}`)
+    handle(level, log)
+  },
   plugins: [{
     // hand rolldown tsc's source maps, so the joined files map back to src
     name: "tsc-source-maps",
     load(id) {
       if (!id.startsWith(dist) || !id.endsWith(".js")) return null
-      const map = `${id}.map`
-      return { code: readFileSync(id, "utf8"), map: existsSync(map) ? readFileSync(map, "utf8") : null }
+      return { code: readFileSync(id, "utf8"), map: readFileSync(`${id}.map`, "utf8") }
     }
   }],
   output: {
