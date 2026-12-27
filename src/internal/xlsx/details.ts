@@ -44,8 +44,8 @@ const attributes = (names: ReadonlyArray<string>): string => names.map((name) =>
 
 /**
  * The characters of a part read tag by tag before the patterns are tried:
- * their first try compiles them (about 1.5 ms in V8), more than a smaller
- * part takes to read.
+ * their first tries compile them (about 0.7 ms for the two in Node 24),
+ * as long as reading about half that many characters takes.
  */
 const RUNS_FROM = 131_072
 
