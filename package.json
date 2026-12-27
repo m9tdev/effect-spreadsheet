@@ -39,7 +39,7 @@
   },
   "scripts": {
     "check": "tsc -p tsconfig.json",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/bundle-dist.ts",
     "lint:effect": "effect-tsgo diagnostics --project tsconfig.json --severity error --format text",
     "test": "vitest run"
   },
@@ -52,6 +52,7 @@
     "@types/node": "^24",
     "effect": "4.1.2",
     "fast-check": "^4.10.2",
+    "rolldown": "1.2.15",
     "typescript": "^7.0.2",
     "vitest": "^5.0.5"
   }
