@@ -24,7 +24,7 @@
 import { Effect, Pull, Stream } from "effect"
 import type * as Arr from "effect/Array"
 import type { Row } from "../Workbook.ts"
-import { yieldNow } from "./yield.ts"
+import { yieldNow, yieldsTaken } from "./yield.ts"
 
 /**
  * Most cells in one chunk of rows, a row counting at least 1 (so that runs
@@ -68,10 +68,20 @@ export const boundedRows = <E, R>(
       /** The upstream chunk being cut, and the index of its first row not handed out. */
       let pending: ReadonlyArray<Row> = []
       let at = 0
+      /**
+       * The cells handed out since a reader last yielded (`yieldsTaken` was
+       * `seen` then). An upstream may hand out several small chunks in one
+       * turn, without a yield between them: once they add up past
+       * `maxCells`, the next one waits for a yield too.
+       */
+      let since = 0
+      let seen = -1
+      /** The cells of the last piece `cut` made. */
+      let cells = 0
       /** The next piece of `pending`, from `at`: as many rows as fit in `maxCells`, at least one. */
       const cut = (): Arr.NonEmptyReadonlyArray<Row> => {
         const start = at
-        let cells = cost(pending[at]!)
+        cells = cost(pending[at]!)
         at++
         // progress: at grows by one per iteration, up to pending.length
         while (at < pending.length) {
@@ -83,14 +93,24 @@ export const boundedRows = <E, R>(
         if (start === 0 && at === pending.length) return pending as Arr.NonEmptyReadonlyArray<Row>
         return pending.slice(start, at) as unknown as Arr.NonEmptyReadonlyArray<Row>
       }
-      const next = Effect.sync(cut)
+      /** Hands `piece` out, counting its cells since the last yield. */
+      const handOut = (piece: Arr.NonEmptyReadonlyArray<Row>): Arr.NonEmptyReadonlyArray<Row> => {
+        since = (yieldsTaken() === seen ? since : 0) + cells
+        seen = yieldsTaken()
+        return piece
+      }
+      const next = Effect.sync(() => handOut(cut()))
       const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, E> = Effect.suspend(() =>
         at < pending.length
           ? Effect.andThen(yieldNow, next)
-          : Effect.map(upstream, (chunk) => {
+          : Effect.flatMap(upstream, (chunk) => {
             pending = chunk
             at = 0
-            return cut()
+            const piece = cut()
+            // pieces of earlier upstream chunks, handed out since the last yield, and this one exceed the bound
+            return yieldsTaken() === seen && since + cells > maxCells
+              ? Effect.map(yieldNow, () => handOut(piece))
+              : Effect.succeed(handOut(piece))
           })
       )
       return pull

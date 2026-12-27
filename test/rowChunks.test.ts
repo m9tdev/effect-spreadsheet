@@ -1,9 +1,10 @@
 /** Rows in chunks of a bounded number of cells, with a yield between the pieces of a cut chunk. */
-import { Effect, Stream } from "effect"
+import { Cause, Effect, Stream } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Csv from "../src/csv/index.ts"
 import { boundedRows, CHUNK_CELLS, cutsRowsFor } from "../src/internal/rowChunks.ts"
 import type { Row } from "../src/Workbook.ts"
+import { yieldNow } from "../src/internal/yield.ts"
 import { counter, metered } from "./helpers/meter.ts"
 
 /** A row with `cells` number cells. */
@@ -57,8 +58,68 @@ describe("boundedRows", () => {
     expect(chunks.length).toBe(at)
     // an upstream chunk within the bound comes out as is
     expect(chunks[0]).toBe(small)
-    // one yield before each piece after the first of its upstream chunk (this upstream yields never)
-    expect(turns).toBe(chunks.length - upstream.length)
+    // one yield before each piece after the first of its upstream chunk, and
+    // before the first piece of an upstream chunk when it and the pieces
+    // handed out since the last yield exceed the bound (this upstream yields never)
+    let expected = 0
+    let since = 0
+    at = 0
+    for (const rows of upstream) {
+      let left = rows.length
+      let first = true
+      while (left > 0) {
+        const chunk = chunks[at++]!
+        const cells = chunk.reduce((n, r) => n + cost(r), 0)
+        if (!first || since + cells > 100) {
+          expected++
+          since = 0
+        }
+        since += cells
+        left -= chunk.length
+        first = false
+      }
+    }
+    expect(turns).toBe(expected)
+    expect(turns).toBeGreaterThan(chunks.length - upstream.length)
+  })
+
+  it("yields between small upstream chunks once they add up past the bound in one turn", async () => {
+    // 12 chunks of 30 cells, handed out without a yield between them (as the
+    // XLS reader hands out its growing chunks within a turn)
+    const upstream = Array.from({ length: 12 }, (_, k) => [row(2 * k, 15), row(2 * k + 1, 15)])
+    const seen: Array<number> = []
+    let cells = 0
+    const { turns } = await Effect.runPromise(Effect.gen(function*() {
+      const meter = counter("bytes")
+      yield* metered(meter, Stream.runForEachArray(boundedRows(Stream.fromArrays(...upstream), 100, true), (chunk) =>
+        Effect.sync(() => {
+          // the cells handed out since the last yield, chunk by chunk
+          if (meter.turns() !== seen.length) {
+            seen.push(cells)
+            cells = 0
+          }
+          cells += chunk.reduce((n, r) => n + cost(r), 0)
+        })))
+      return { turns: meter.turns() }
+    }))
+    seen.push(cells)
+    // 3 chunks (90 cells) fit between two yields, a 4th would pass 100
+    expect(seen).toEqual([90, 90, 90, 90])
+    expect(turns).toBe(3)
+  })
+
+  it("adds no yield when the upstream yields between its chunks", async () => {
+    const upstream = Array.from({ length: 12 }, (_, k): readonly [Row, ...Array<Row>] => [row(2 * k, 15), row(2 * k + 1, 15)])
+    let i = 0
+    // yields through the readers' yield before every chunk after the first
+    const pull = Effect.suspend(() => {
+      if (i >= upstream.length) return Cause.done()
+      const chunk = upstream[i++]!
+      return i === 1 ? Effect.succeed(chunk) : Effect.as(yieldNow, chunk)
+    })
+    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromPull(Effect.succeed(pull)), 100, true))
+    expect(chunks).toEqual(upstream)
+    expect(turns).toBe(upstream.length - 1)
   })
 
   it("a piece may hold exactly the bound", async () => {

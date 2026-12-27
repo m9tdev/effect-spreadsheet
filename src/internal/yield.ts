@@ -98,5 +98,12 @@ const runtimeYield: Effect.Effect<void> = yieldFor(globalThis)
  */
 export const yieldNow: Effect.Effect<void> = Effect.flatMap(WorkMeter, (meter) => {
   meter.turn()
+  yields++
   return runtimeYield
 })
+
+/** How many times a reader took {@link yieldNow} in this runtime: a change since a read of it means a yield came in between. */
+let yields = 0
+
+/** The count of {@link yieldNow} calls so far (see `yields`). */
+export const yieldsTaken = (): number => yields
