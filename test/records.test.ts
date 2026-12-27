@@ -4,6 +4,7 @@ import { Cause, Effect, Stream } from "effect"
 import fc from "fast-check"
 import * as Cell from "../src/Cell.ts"
 import * as Csv from "../src/csv/index.ts"
+import { isJavaScriptCore } from "../src/internal/records.ts"
 import * as Spreadsheet from "../src/Spreadsheet.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import type { Row } from "../src/Workbook.ts"
@@ -333,6 +334,22 @@ describe("toRecords", () => {
       assert.deepStrictEqual(entries(recs(rows, { header: "first-row", defval: null })), filled)
       for (const record of recs(rows, { header: "first-row", defval: null })) assert.strictEqual(Object.getPrototypeOf(record), Object.prototype)
     }
+  })
+
+  it("JavaScriptCore is told apart by the Bun global or a WebKit user agent without Chrome", () => {
+    const safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15"
+    const iosChrome = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/138.0.7204.156 Mobile/15E148 Safari/604.1"
+    const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+    const edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0"
+    const firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefox/148.0"
+    assert.isTrue(isJavaScriptCore(safari, undefined))
+    assert.isTrue(isJavaScriptCore(iosChrome, undefined))
+    assert.isTrue(isJavaScriptCore("Bun/1.4.5", {}))
+    assert.isFalse(isJavaScriptCore(chrome, undefined))
+    assert.isFalse(isJavaScriptCore(edge, undefined))
+    assert.isFalse(isJavaScriptCore(firefox, undefined))
+    assert.isFalse(isJavaScriptCore("Node.js/24", undefined))
+    assert.isFalse(isJavaScriptCore(undefined, undefined))
   })
 
   it("records of a wide header keep every key in column order", () => {

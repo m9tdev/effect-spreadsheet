@@ -81,13 +81,29 @@ interface Ready {
 }
 
 /**
+ * Whether a runtime runs JavaScriptCore: Bun (`bun`: its `Bun` global), or
+ * a WebKit browser that is not Chromium-based (`userAgent`: its
+ * `navigator.userAgent`), such as Safari and every browser on iOS.
+ */
+export const isJavaScriptCore = (userAgent: unknown, bun: unknown): boolean =>
+  bun !== undefined || (typeof userAgent === "string" && userAgent.includes("AppleWebKit/") && !userAgent.includes("Chrome/"))
+
+const JAVASCRIPTCORE = isJavaScriptCore(
+  (globalThis as { readonly navigator?: { readonly userAgent?: unknown } }).navigator?.userAgent,
+  (globalThis as { readonly Bun?: unknown }).Bun
+)
+
+/**
  * How many header-named keys a shape is made for. Below 20 a record built
  * key by key keeps a fast layout anyway, and a run of a small table would
  * pay for the shape; past a few hundred, copying it was slower than
- * building records key by key.
+ * building records key by key. JavaScriptCore keeps an object of more than
+ * about 130 properties in a slow layout, and there a copy of a wider shape
+ * was 3 to 4 times slower than building the record key by key (Bun and
+ * WebKit alike), so there shapes stop at 128 keys.
  */
 const SHAPE_MIN_KEYS = 20
-const SHAPE_MAX_KEYS = 256
+const SHAPE_MAX_KEYS = JAVASCRIPTCORE ? 128 : 256
 
 /**
  * An object with the header-named keys, in column order, each holding
