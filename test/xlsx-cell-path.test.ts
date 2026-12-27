@@ -192,6 +192,29 @@ describe("xlsx cell path", () => {
     ])
   })
 
+  it("reads cells with attributes the rules don't read whole, as Excel's dynamic-array and in-cell picture cells", () => {
+    const xml = sheet(
+      `<row r="1" spans="1:4" x14ac:dyDescent="0.25"><c r="A1" t="str" cm="1"><f t="array" ref="A1">_xlfn.XLOOKUP(B1,C:C,D:D)</f><v>Porto</v></c>` +
+        `<c r="B1" t="e" vm="3"><v>#VALUE!</v></c><c cm="2" s="1" r="C1" ph="1" x14ac:dyDescent="0.25"><v>44197</v></c>` +
+        `<c r="D1" ss="1" te="b" rr="2"><v>1.5</v></c></row>`
+    )
+    const { rows, error, whole } = same([xml])
+    expect(error).toBeUndefined()
+    expect(whole).toBe(4)
+    expect(rows).toEqual([
+      {
+        index: 0,
+        hidden: false,
+        cells: [
+          { _tag: "Text", column: 0, value: "Porto", formula: "_xlfn.XLOOKUP(B1,C:C,D:D)" },
+          { _tag: "Error", column: 1, value: "#VALUE!" },
+          { _tag: "Date", column: 2, value: new Date(Date.UTC(2021, 0, 1)), numFmt: "yyyy-mm-dd" },
+          { _tag: "Number", column: 3, value: 1.5 }
+        ]
+      }
+    ])
+  })
+
   it("reads prefixed cells whole, and rows without a number, numbered by their first cell", () => {
     const xml = `<x:worksheet xmlns:x="urn:x"><x:sheetData><x:row><x:c r="B4" t="s"><x:v>0</x:v></x:c><x:c><x:v>1</x:v></x:c></x:row>` +
       `<x:row><x:c t="str"><x:v>a &amp; b</x:v></x:c></x:row></x:sheetData></x:worksheet>`
@@ -225,8 +248,16 @@ describe("xlsx cell path", () => {
   it("leaves every other cell to the rules, which give the same rows or error", () => {
     const left = [
       // attributes it doesn't take
-      `<c r="A1" cm="1"><v>1</v></c>`,
       `<c r='A1'><v>1</v></c>`,
+      `<c r="A1" cm='1'><v>1</v></c>`,
+      `<c r="A1" cm="1" cm="2"><v>1</v></c>`,
+      `<c cm="1" r="A1" vm="1" cm="1"><v>1</v></c>`,
+      `<c r="A1" cm="&amp;"><v>1</v></c>`,
+      `<c r="A1" a&b="1"><v>1</v></c>`,
+      `<c r="A1" 1a="1"><v>1</v></c>`,
+      `<c r="A1" a:b:c="1"><v>1</v></c>`,
+      `<c r="A1" cm ="1"><v>1</v></c>`,
+      `<c r="A1" xmlns="urn:a"><v>1</v></c>`,
       `<c  r="A1"/>`.replace("  ", "\t"),
       `<c r = "A1"/>`,
       `<c r="a1"/>`,
@@ -299,13 +330,13 @@ describe("xlsx cell path", () => {
   })
 
   it("stops for the rest of the part once it left most cells it was offered", () => {
-    const odd = Array.from({ length: 100 }, (_, k) => `<row r="${k + 1}"><c r="A${k + 1}" cm="1"><v>${k}</v></c></row>`).join("")
+    const odd = Array.from({ length: 100 }, (_, k) => `<row r="${k + 1}"><c r='A${k + 1}'><v>${k}</v></c></row>`).join("")
     const usual = Array.from({ length: 100 }, (_, k) => `<row r="${k + 101}"><c r="A${k + 101}"><v>${k}</v></c></row>`).join("")
     const off = same([sheet(odd + usual)])
     expect(off.rows).toHaveLength(200)
     expect(off.whole).toBe(0)
     // a few odd cells among usual ones don't stop it
-    const mixed = Array.from({ length: 200 }, (_, k) => `<row r="${k + 1}"><c r="A${k + 1}"${k % 3 === 0 ? ` cm="1"` : ""}><v>${k}</v></c></row>`).join("")
+    const mixed = Array.from({ length: 200 }, (_, k) => `<row r="${k + 1}"><c ${k % 3 === 0 ? `r='A${k + 1}'` : `r="A${k + 1}"`}><v>${k}</v></c></row>`).join("")
     expect(same([sheet(mixed)]).whole).toBe(133)
   })
 
