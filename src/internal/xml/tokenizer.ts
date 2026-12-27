@@ -97,13 +97,14 @@ export interface XmlElement {
   /**
    * Passes over runs of the element's direct content that the handler has
    * no use for (see `Runs`): at a `<` directly inside the element, past
-   * the runs' `from` and starting with their `lead`, their `pattern` is
-   * tried on the next `RUN_WINDOW` characters of the piece, and what it
-   * matches is passed over without events, as one step. After tries that
-   * match nothing, the next ones are passed up, more of them each time (up
-   * to `RUN_BACKOFF`), until one matches: content that keeps missing costs
-   * few tries. When `maxXmlDepth` leaves less room than the runs' `depth`,
-   * or an enclosing element's text is collected, this does nothing.
+   * the runs' `from` and followed by their `lead`'s second character,
+   * their `pattern` is tried on the next `RUN_WINDOW` characters of the
+   * piece, and what it matches is passed over without events, as one step.
+   * After tries that match nothing, the next ones are passed up, more of
+   * them each time (up to `RUN_BACKOFF`), until one matches: content that
+   * keeps missing costs few tries. When `maxXmlDepth` leaves less room
+   * than the runs' `depth`, or an enclosing element's text is collected,
+   * this does nothing.
    */
   readonly skipRuns: (runs: Runs) => void
 }
@@ -112,7 +113,8 @@ export interface XmlElement {
  * Runs of an element's content to pass over (`XmlElement.skipRuns`). For
  * every string `pattern` matches (sticky, from a `<`), the caller
  * guarantees:
- * - it starts with `lead`;
+ * - it starts with `lead` (`<` and at least one character: only the
+ *   second is compared before a try);
  * - the tokenizer accepts it under the limits in force: well-formed
  *   elements and text, unique attribute names, no references, each value,
  *   text and stretch of markup within `maxStringLength`, each tag within
@@ -137,7 +139,7 @@ export const RUN_BACKOFF = 63
 /** Runs asked for in a document, and the tries passed up after misses: shared by every element they are asked for. */
 interface RunState {
   readonly runs: Runs
-  /** The lead's second character (after the `<`) and the runs' `from`, to tell most other content without a call. */
+  /** The lead's second character (after the `<`) and the runs' `from`. */
   readonly second: number
   readonly from: number
   /** Tries to pass up before the next one. */
@@ -329,10 +331,18 @@ export class XmlTokenizer implements XmlElement {
   /** The state of each runs asked for (a handler asks for one or two), made at the first; and the last one asked for. */
   private runStates: Map<Runs, RunState> | undefined
   private lastRuns: RunState | undefined
-  /** The runs passed over, by the depth (stack length) of the element whose content they are in. */
-  private readonly runs: Array<RunState | undefined> = []
-  /** The open elements with runs in `runs` (0 for most documents, which then never look it up). */
-  private runsOpen = 0
+  /** The open elements with runs, innermost last: their depths (stack length) and runs. */
+  private readonly runDepths: Array<number> = []
+  private readonly runsAt: Array<RunState> = []
+  /**
+   * The innermost of them: its depth and its runs (-1 and undefined when
+   * there is none), and its lead's second character (-1 when none), which
+   * every '<' is compared with first: most of what doesn't start a run is
+   * told by that one comparison.
+   */
+  private runDepth = -1
+  private runState: RunState | undefined
+  private runSecond = -1
   private phase: Phase = "Prolog"
   /** Characters fed before the current piece. */
   private consumed = 0
@@ -374,27 +384,20 @@ export class XmlTokenizer implements XmlElement {
    * on a window of the piece: one try examines at most `RUN_WINDOW`
    * characters (and backtracks over them a bounded number of times), and
    * the characters it leaves unmatched are read by the usual scan next, so
-   * the tries add a constant factor to the work.
+   * the tries add a constant factor to the work. Called when the '<' is
+   * followed by the lead's second character; checked here: the depth,
+   * `from`, the back-off, then the pattern.
    */
   private runEnd(chunk: string, lt: number): number {
-    const depth = this.stack.length
-    const state = depth < this.runs.length ? this.runs[depth] : undefined
-    // the lead's second character first, here (small enough to inline): most
-    // of what doesn't start a run is told this way, without a call
-    return state === undefined || chunk.charCodeAt(lt + 1) !== state.second || this.consumed + lt < state.from
-      ? lt
-      : this.tryRun(state, chunk, lt)
-  }
-
-  /** `runEnd` past the first checks: the rest of the lead, the back-off, then the pattern. */
-  private tryRun(state: RunState, chunk: string, lt: number): number {
-    const runs = state.runs
-    if (!chunk.startsWith(runs.lead, lt)) return lt
+    const state = this.runState!
+    if (this.stack.length !== this.runDepth || this.consumed + lt < state.from) return lt
     if (state.skip > 0) {
       state.skip--
       return lt
     }
-    const pattern = runs.pattern
+    // (the rest of the lead isn't compared: the pattern starts with it, so
+    // a try on other content is a miss)
+    const pattern = state.runs.pattern
     pattern.lastIndex = 0
     let matched: boolean
     try {
@@ -455,8 +458,10 @@ export class XmlTokenizer implements XmlElement {
         } else {
           error = this.flushText()
           if (error !== undefined) break
-          if (this.runsOpen !== 0) {
-            // a run of content the handler has no use for
+          // NaN when the piece ends after '<'
+          const first = chunk.charCodeAt(lt + 1)
+          if (first === this.runSecond) {
+            // perhaps a run of content the handler has no use for
             const end = this.runEnd(chunk, lt)
             if (end > lt) {
               this.work += end - lt
@@ -465,8 +470,6 @@ export class XmlTokenizer implements XmlElement {
             }
           }
           this.markupStart = this.consumed + lt
-          // NaN when the piece ends after '<'
-          const first = chunk.charCodeAt(lt + 1)
           if (lt + 1 < n && first !== 0x21 && first !== 0x3F) {
             const next = this.scanTag(this.beginTag(first !== 0x2F), chunk, lt + 1)
             if (typeof next !== "number") {
@@ -857,8 +860,18 @@ export class XmlTokenizer implements XmlElement {
       }
       this.lastRuns = state
     }
-    this.runs[this.stack.length] = state
-    this.runsOpen++
+    this.runDepths.push(this.stack.length)
+    this.runsAt.push(state)
+    this.setRuns()
+  }
+
+  /** Makes the innermost open element with runs the one `feed` checks. */
+  private setRuns(): void {
+    const k = this.runsAt.length - 1
+    const state = k < 0 ? undefined : this.runsAt[k]
+    this.runState = state
+    this.runDepth = state === undefined ? -1 : this.runDepths[k]!
+    this.runSecond = state === undefined ? -1 : state.second
   }
 
   /** An end tag: `src[from, to)` is everything between its '<' and '>', starting with '/'. */
@@ -873,10 +886,10 @@ export class XmlTokenizer implements XmlElement {
   private closeElement(qname: string): Status {
     const depth = this.stack.length
     this.stack.pop()
-    // (reads within the array only: one past its end is slower)
-    if (this.runsOpen !== 0 && depth < this.runs.length && this.runs[depth] !== undefined) {
-      this.runs[depth] = undefined
-      this.runsOpen--
+    if (depth === this.runDepth) {
+      this.runDepths.pop()
+      this.runsAt.pop()
+      this.setRuns()
     }
     if (this.stack.length === 0) this.phase = "Epilog"
     if (this.skipAt !== 0) {
