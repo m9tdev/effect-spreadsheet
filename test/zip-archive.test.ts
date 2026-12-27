@@ -765,6 +765,18 @@ describe("zip archive: the platform checks the CRC-32 of deflated entries", () =
     expect(made).toEqual(["gzip", "gzip", "gzip"])
   })
 
+  it("where the platform has no gzip decompressor, reads take the plain inflater", async () => {
+    const data = new Uint8Array(50_000).map((_, i) => 97 + ((i * i) % 23))
+    const zip = await rawZip(await deflateRaw(data), testCrc32(data), data.length)
+    const checked = inflateGzipWith(counting([], () => {
+      throw new TypeError("unsupported format")
+    }))
+    const archive = Result.getOrThrow(open(zip, limits, { raw: inflateRawWeb, checked }))
+    const first = await outcome(archive)
+    expect(first.error).toBeUndefined()
+    expect(first.bytes).toBe(Buffer.from(data).toString("base64"))
+  })
+
   it("a checking inflater cancelled while the decompressor is being asked makes no stream and ends", async () => {
     const data = await deflateRaw(new Uint8Array(10_000).fill(97))
     const made: Array<string> = []

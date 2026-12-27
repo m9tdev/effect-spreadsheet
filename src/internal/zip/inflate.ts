@@ -121,16 +121,15 @@ const platformDecompression: Decompression = (format) => new DecompressionStream
  * empty deflate stream, gzip framing, then other deflate data would read
  * without an error, where the plain inflater fails. So the first checking
  * inflater asks the decompressor once whether it rejects a second member,
- * and its first read waits for the answer. Where it doesn't, every
- * checking inflater rejects with `Unchecked` at its first read, before
- * any output: reads then take the plain way.
+ * and its first read waits for the answer. Where it doesn't (or has no
+ * gzip format), every checking inflater rejects with `Unchecked` at its
+ * first read, before any output: reads then take the plain way.
  */
 export const inflateGzipWith = (decompression: Decompression): InflateChecked => {
   /** Whether the decompressor rejects a second gzip member, once known; the pending answer before. */
   let strict: boolean | Promise<boolean> | undefined
   return (compressed, expected) => {
     if (strict === true) return inflateWeb(compressed, expected, decompression)
-    if (strict === false) return refusing
     if (strict === undefined) {
       strict = rejectsSecondMember(decompression).then((rejects) => {
         strict = rejects
@@ -156,12 +155,6 @@ export const inflateGzipWith = (decompression: Decompression): InflateChecked =>
       }
     }
   }
-}
-
-/** The checking inflater of a decompressor that can't vouch for an entry (see `inflateGzipWith`). */
-const refusing: Inflater = {
-  next: () => Promise.reject(new Unchecked("the gzip decompressor reads past the first member")),
-  cancel: () => {}
 }
 
 /** Two empty gzip members. */
