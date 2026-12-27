@@ -41,11 +41,12 @@ class WindowMessage extends Event {
  */
 const fakeWindow = (userAgent: string) => {
   const target = new EventTarget()
-  const counter = { posts: 0, last: "", listeners: 0 }
+  const counter = { posts: 0, last: "", listeners: 0, capturing: 0 }
   const add = target.addEventListener.bind(target)
   const window = Object.assign(target, {
     addEventListener: (...args: Parameters<EventTarget["addEventListener"]>) => {
       counter.listeners++
+      if (args[2] === true) counter.capturing++
       add(...args)
     },
     navigator: { userAgent },
@@ -145,8 +146,10 @@ describe("reader yields", () => {
       })
     })
     expect(ran).toEqual(["a1", "b1", "a2", "a3", "b2"])
-    // one listener per instance (and the application's), however many posts
-    expect(counter.listeners).toBe(3)
+    // one listener per instance (and the application's), however many posts; the library's
+    // listen in the capture phase, which browsers call at the target before the page's own
+    // listeners (Node's EventTarget doesn't), so stopping its messages there hides them
+    expect([counter.listeners, counter.capturing]).toEqual([3, 2])
     // the application saw the other messages, and none of the library's own
     expect(seen).toEqual(["hello", expect.stringMatching(/^effect-spreadsheet:yield:/)])
   })
