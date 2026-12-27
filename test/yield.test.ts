@@ -26,8 +26,12 @@ const FIREFOX = "Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefo
 
 /** A message event as a window dispatches it (Node's MessageEvent takes only ports as its source). */
 class WindowMessage extends Event {
-  constructor(readonly data: unknown, readonly source: unknown) {
+  readonly data: unknown
+  readonly source: unknown
+  constructor(data: unknown, source: unknown) {
     super("message")
+    this.data = data
+    this.source = source
   }
 }
 
@@ -37,8 +41,13 @@ class WindowMessage extends Event {
  */
 const fakeWindow = (userAgent: string) => {
   const target = new EventTarget()
-  const counter = { posts: 0, last: "" }
+  const counter = { posts: 0, last: "", listeners: 0 }
+  const add = target.addEventListener.bind(target)
   const window = Object.assign(target, {
+    addEventListener: (...args: Parameters<EventTarget["addEventListener"]>) => {
+      counter.listeners++
+      add(...args)
+    },
     navigator: { userAgent },
     postMessage: (data: string) => {
       counter.posts++
@@ -114,8 +123,8 @@ describe("reader yields", () => {
   it("post window tasks in order, one per message, each instance only its own, and hide them from the page", async () => {
     const { counter, window } = fakeWindow(SAFARI)
     const seen: Array<unknown> = []
-    const first = windowMessageTask(window as MessageWindow)
-    const second = windowMessageTask(window as MessageWindow)
+    const first = windowMessageTask(window as unknown as MessageWindow)
+    const second = windowMessageTask(window as unknown as MessageWindow)
     const ran: Array<string> = []
     await new Promise<void>((resolve) => {
       first(() => ran.push("a1"))
@@ -136,6 +145,8 @@ describe("reader yields", () => {
       })
     })
     expect(ran).toEqual(["a1", "b1", "a2", "a3", "b2"])
+    // one listener per instance (and the application's), however many posts
+    expect(counter.listeners).toBe(3)
     // the application saw the other messages, and none of the library's own
     expect(seen).toEqual(["hello", expect.stringMatching(/^effect-spreadsheet:yield:/)])
   })
