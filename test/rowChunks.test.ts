@@ -2,9 +2,9 @@
 import { Cause, Effect, Stream } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Csv from "../src/csv/index.ts"
-import { boundedRows, CHUNK_CELLS, cutsRowsFor } from "../src/internal/rowChunks.ts"
+import { boundedRows, CHUNK_CELLS, cutsRowsFor, PROBE_CELLS } from "../src/internal/rowChunks.ts"
 import type { Row } from "../src/Workbook.ts"
-import { yieldNow } from "../src/internal/yield.ts"
+import { yieldNow, yieldsTaken } from "../src/internal/yield.ts"
 import { counter, metered } from "./helpers/meter.ts"
 
 /** A row with `cells` number cells. */
@@ -125,8 +125,43 @@ describe("boundedRows", () => {
   it("a piece may hold exactly the bound", async () => {
     const exact = [row(0, 25), row(1, 25), row(2, 25), row(3, 25)]
     const over = [row(4, 50), row(5, 50), row(6, 50)]
-    const { chunks } = await chunksOf(boundedRows(Stream.fromArrays(exact, over), 100, true))
+    // no probe (see the tests of the consumer's budget below), so the pieces are as big as the bound allows
+    const { chunks } = await chunksOf(boundedRows(Stream.fromArrays(exact, over), 100, true, Infinity))
     expect(chunks.map((chunk) => chunk.map((r) => r.index))).toEqual([[0, 1, 2, 3], [4, 5], [6]])
+  })
+
+  it("cuts pieces so that a consumer running Effects per row stays within the fiber's budget between two yields", async () => {
+    // one upstream chunk of 20 000 rows (empty or one cell): pieces of up to 1024 rows, more than a consumer
+    // spending several operations per row can take before Effect's own yield (2048 operations)
+    const rows = Array.from({ length: 20_000 }, (_, k) => row(k, k % 2))
+    // the fiber's operation count and the library's yield count, seen at each row
+    const seen: Array<readonly [ops: number, yields: number]> = []
+    const perRow = (r: Row) =>
+      Effect.andThen(
+        Effect.andThen(Effect.void, Effect.void),
+        Effect.withFiber((fiber) => Effect.sync(() => void seen.push([fiber.currentOpCount, yieldsTaken()])))
+      ).pipe(Effect.as(r))
+    const out = await Effect.runPromise(Stream.runCollect(Stream.mapEffect(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), perRow)))
+    expect(Array.from(out)).toEqual(rows)
+    // between two of the library's yields the count only grows: the fiber never passed its budget and yielded on
+    // its own (which, without setImmediate, is a setTimeout that a hidden tab holds for about a second)
+    let resets = 0
+    for (let k = 1; k < seen.length; k++) {
+      if (seen[k]![1] === seen[k - 1]![1] && seen[k]![0] < seen[k - 1]![0]) resets++
+    }
+    expect(resets).toBe(0)
+    // and the library yielded more often than once per 1024 rows to keep it so
+    expect(seen[seen.length - 1]![1] - seen[0]![1]).toBeGreaterThan(rows.length / CHUNK_CELLS)
+  })
+
+  it("hands a consumer that drains the rows pieces as big as the bound, after a first probe", async () => {
+    const rows = Array.from({ length: 20_000 }, (_, k) => row(k, k % 2))
+    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true))
+    expect(chunks.flat()).toEqual(rows)
+    // the probe, the rest of the first turn, then whole pieces of the bound: no more yields than without the probe
+    expect(chunks[0]!.length).toBe(PROBE_CELLS)
+    expect(chunks.slice(2, -1).every((chunk) => chunk.length === CHUNK_CELLS)).toBe(true)
+    expect(turns).toBe(Math.ceil(rows.length / CHUNK_CELLS) - 1)
   })
 
     it("passes an upstream error on after the rows before it", async () => {
