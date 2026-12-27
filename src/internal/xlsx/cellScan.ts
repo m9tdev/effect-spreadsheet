@@ -58,7 +58,7 @@ const COLON = 0x3A
  * it has seen one, handles every character code more slowly.) A cell
  * nearer the end is left to the tokenizer, as one cut by the end is.
  */
-const MARGIN = 32
+export const MARGIN = 32
 
 /** The most attributes a tag the scan doesn't read may have (the tokenizer's fast paths take no more). */
 const MAX_ATTRIBUTES = 8
@@ -93,7 +93,7 @@ const sharedEnd = (piece: string, p: number, last: number, scope: ChildScope): n
 export type CellType = "s" | "n" | "b" | "e" | "d" | "str" | "inlineStr"
 
 /** The longest namespace prefix the scan takes, without its colon. */
-const MAX_PREFIX = 15
+export const MAX_PREFIX = 15
 
 /**
  * The longest text checked a character at a time; a longer one is sliced
@@ -129,8 +129,8 @@ const sameName = (piece: string, a: number, b: number, c: number, d: number): bo
   return true
 }
 
-const isLetter = (c: number): boolean => (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
-const isLetterOrDigit = (c: number): boolean => isLetter(c) || (c >= 0x30 && c <= 0x39)
+export const isLetter = (c: number): boolean => (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+export const isLetterOrDigit = (c: number): boolean => isLetter(c) || (c >= 0x30 && c <= 0x39)
 
 /** The fields of the cell the scan read last; reused from cell to cell. */
 export class CellScan {
@@ -361,9 +361,10 @@ export class CellScan {
    * name of letters and digits (and one colon), not starting with `xmlns`,
    * not among the `index` such names read before it in the tag, and the
    * value without `&`. The position of the closing quote (before `last`),
-   * or -1.
+   * or -1. (The row scan checks the attributes of a row's start tag with
+   * it too.)
    */
-  private otherAttribute(piece: string, p: number, last: number, index: number): number {
+  otherAttribute(piece: string, p: number, last: number, index: number): number {
     const names = NAMES
     if (!isLetter(piece.charCodeAt(p)) || index >= MAX_ATTRIBUTES || piece.startsWith("xmlns", p)) return -1
     // the name: letters and digits, one colon between them

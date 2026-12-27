@@ -42,6 +42,8 @@ const INLINE = `${CELL}/is`
 
 /** What one pass over a worksheet part does with the elements it reads; the elements it leaves are matched all the same. */
 export interface SheetPass {
+  /** The sheet data; its `open` may ask for its children's start tags (`readChildTags`). */
+  readonly sheetData?: XmlRule
   readonly row?: XmlRule
   /** A cell; its `open` may skip it ("skip"), and then its children aren't read. */
   readonly cell?: XmlRule
@@ -68,6 +70,7 @@ export const sheetRules = (part: string, pass: SheetPass): XmlRules => ({
   skip: [EXTENSIONS, `${SHEET_DATA}${EXTENSIONS}`, `${INLINE}${EXTENSIONS}`],
   opaque: [SHEET_DATA, CELL],
   on: {
+    [SHEET_DATA]: pass.sheetData ?? {},
     [ROW]: pass.row ?? {},
     [CELL]: pass.cell ?? {},
     [VALUE]: pass.value ?? {},

@@ -37,6 +37,10 @@
  *   or one whose reading would fail or reach a limit, is read through the
  *   rules, which give the error. The rows, errors and work are the same
  *   either way.
+ * - Likewise, a row's start tag in the sheet data is read in place
+ *   (`RowScan`) when it is of the usual shape, whatever attributes the
+ *   rules don't read it has (LibreOffice writes seven on every row): only
+ *   its `r` and `hidden` are handed on to the rules.
  * - Nothing is sized by the declared `<dimension>`; cost follows the cells
  *   present. Limits: row and column indexes, rows and cells per sheet,
  *   string lengths, and the XML limits.
@@ -61,6 +65,7 @@ import { type Opened, rulesHandler } from "../xml/rules.ts"
 import type { ChildReader, ChildScope, XmlAttributes, XmlHandler } from "../xml/tokenizer.ts"
 import { CellScan } from "./cellScan.ts"
 import { malformed, NINE_DIGITS, RichString } from "./parts.ts"
+import { RowScan } from "./rowScan.ts"
 import { sheetRules } from "./sheetRules.ts"
 
 export interface SheetContext {
@@ -175,6 +180,11 @@ export class SheetRows implements XmlHandler {
     return this.rows.take()
   }
 
+  /** How many row start tags were read in place (see `RowScan`), for tests. */
+  get rowTagsReadWhole(): number {
+    return this.rowScan.tagsReadWhole
+  }
+
   /** How many cells the cell path read (see `readCell`), for tests. */
   get cellsReadWhole(): number {
     return this.wholeCellsRead
@@ -191,6 +201,7 @@ export class SheetRows implements XmlHandler {
   private readonly context: SheetContext
   /** The cell read whole last (see `readCell`), and how many were (for tests that check the path is taken). */
   private readonly scan = new CellScan()
+  private readonly rowScan = new RowScan()
   private wholeCellsRead = 0
   /**
    * The cells the cell path left to the rules, and whether it is still
@@ -222,6 +233,12 @@ export class SheetRows implements XmlHandler {
       cellInOtherRow: (row, ref) => malformed(`cell ${JSON.stringify((ref ?? "").slice(0, 20))} in row ${row + 1}`, part)
     })
     const handler = rulesHandler(sheetRules(part, {
+      // the rows' start tags are read in place where they can be (`RowScan`)
+      sheetData: {
+        open: (_, element) => {
+          if (this.wholeCells) element.readChildTags(this.rowScan)
+        }
+      },
       row: {
         open: (attributes, element) => {
           const opened = this.openRow(attributes)
