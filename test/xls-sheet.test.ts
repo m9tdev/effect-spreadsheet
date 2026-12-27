@@ -557,11 +557,40 @@ describe("xls sheet: emitting rows", () => {
     ])
   })
 
-  it("ROW-only rows come out in chunks of at most BATCH_RECORDS rows", async () => {
+  it("ROW-only rows come out in chunks that start at 64 rows and double up to 1024 (a row counts one more than its cells)", async () => {
     const wb = await Effect.runPromise(Xls.read(X.xls(one(Array.from({ length: 10 * BATCH_RECORDS }, (_, r) => X.row(r))))))
     const chunks = Array.from(await Effect.runPromise(Stream.runCollect(Stream.chunks(Workbook.rows(wb, 0)))))
     expect(chunks.reduce((n, c) => n + c.length, 0)).toBe(10 * BATCH_RECORDS)
-    expect(Math.max(...chunks.map((c) => c.length))).toBe(BATCH_RECORDS)
+    expect(chunks.slice(0, 6).map((c) => c.length)).toEqual([64, 128, 256, 512, 1024, 1024])
+    expect(Math.max(...chunks.map((c) => c.length))).toBe(1024)
+  })
+
+  it("a chunk ends at the row that brings its cells (and one per row) to 64, 128, ... 1024", async () => {
+    // 2 000 rows of 8 cells: 9 each, so chunks of 8 rows (72), 15 (135), 29 (261), 57 (513), then 114 (1 026)
+    const wb = await Effect.runPromise(Xls.read(X.xls(one(Array.from({ length: 2000 }, (_, r) => X.mulBlank(r, 0, new Array(8).fill(0)))))))
+    const chunks = Array.from(await Effect.runPromise(Stream.runCollect(Stream.chunks(Workbook.rows(wb, 0)))))
+    expect(chunks.reduce((n, c) => n + c.length, 0)).toBe(2000)
+    expect(chunks.slice(0, 7).map((c) => c.length)).toEqual([8, 15, 29, 57, 114, 114, 114])
+  })
+
+  it("chunks go out within a turn: the yields to the event loop follow the turns' budget, not the chunks", async () => {
+    // 65 536 one-cell rows: about 16 turns for the index pass and 18 for the rows (a record costs 16, a cell
+    // and a row 1 each, of 65 536 a turn), but over 128 chunks
+    const wb = await Effect.runPromise(Xls.read(X.xls(one(Array.from({ length: 65_536 }, (_, r) => X.number(r, 0, 0, r))))))
+    const steps = counter("steps")
+    let chunks = 0
+    await Effect.runPromise(metered(steps, Stream.runForEachArray(Workbook.rows(wb, 0), () => Effect.sync(() => void chunks++))))
+    expect(chunks).toBeGreaterThanOrEqual(128)
+    expect(steps.turns()).toBeLessThanOrEqual(40)
+    expect(steps.turns()).toBeGreaterThanOrEqual(30)
+  })
+
+  it("a sheet's rows start with a yield to the event loop, before any of their work", async () => {
+    const wb = await Effect.runPromise(Xls.read(X.xls(one(Array.from({ length: 100 }, (_, r) => X.number(r, 0, 0, r))))))
+    const events: Array<string> = []
+    const meter: Meter = { add: (unit, count) => void (unit === "steps" && count > 0 && events.push("steps")), turn: () => void events.push("turn") }
+    await Effect.runPromise(metered(meter, Stream.runDrain(Workbook.rows(wb, 0))))
+    expect(events.slice(0, 2)).toEqual(["turn", "steps"])
   })
 
   it("repeated ROW records give one row each, hidden if any of them hides it", async () => {
