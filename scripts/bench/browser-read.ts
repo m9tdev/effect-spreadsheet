@@ -168,6 +168,8 @@ if(!(d>0)){c.zeroTimeouts++;const t=performance.now();return st(function(){const
 if(typeof f==="function")f(...a)},0)}return st(f,d,...a)};
 const pm=MessagePort.prototype.postMessage;
 MessagePort.prototype.postMessage=function(...a){if(c.on)c.messages++;return pm.apply(this,a)};
+const wm=globalThis.postMessage;
+globalThis.postMessage=function(...a){if(c.on)c.messages++;return wm.apply(this,a)};
 }</script>`
 const shim = `<script>{const c=globalThis.benchTasks;const q=[];const ch=new MessageChannel();ch.port1.onmessage=()=>{const f=q.shift();f&&f()};` +
   `globalThis.setImmediate=(f)=>{if(c.on)c.immediates++;q.push(f);ch.port2.postMessage(0);return f};` +
