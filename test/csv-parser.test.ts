@@ -147,8 +147,8 @@ describe("csv parser: steps", () => {
     const long = (n: number) => `${"x".repeat(99)}\n`.repeat(n)
     const p = parser({ delimiter: "," })
     const steps = stepsOf(p, long(2000)).map((rows) => rows.length)
-    // the first step is a few hundred characters, the next ones grow
-    assert.isAtMost(steps[0]!, 3)
+    // the first step is 1 Ki characters, the next ones grow
+    assert.isAtMost(steps[0]!, Math.ceil(1024 / 100))
     assert.isAbove(steps[1]!, steps[0]!)
     assert.isAbove(steps[2]!, steps[1]!)
     assert.isAtMost(Math.max(...steps), Math.ceil(65536 / 100))
@@ -161,10 +161,11 @@ describe("csv parser: steps", () => {
     assert.strictEqual(rowsOf(parser({ delimiter: "," }).feed(long(2000), false)).length, 2000)
   })
 
-  it("a step also ends after 4096 rows, and the next one goes on right after the last row: LF, CRLF, CR, blank lines", () => {
+  it("a step also ends after a number of rows (128 at first, 4096 at most), and the next one goes on right after the last row: LF, CRLF, CR, blank lines", () => {
     for (const line of ["ab\n", "a\r\n", "a\r", "\n", "\r\n"]) {
       const p = parser({ delimiter: "," })
       const steps = stepsOf(p, line.repeat(30_000))
+      assert.isAtMost(steps[0]!.length, 128, JSON.stringify(line))
       assert.isAtMost(Math.max(...steps.map((rows) => rows.length)), 4096, JSON.stringify(line))
       const rows = steps.flat()
       assert.deepStrictEqual(rows.map((r) => r.index), Array.from({ length: 30_000 }, (_, k) => k), JSON.stringify(line))
@@ -193,20 +194,20 @@ describe("csv parser: steps", () => {
 
 describe("csv parser: steps and errors", () => {
   it("an error in a later step with no rows of its own: feed gives the rows before it, then the error", () => {
-    // the first step (256 characters) ends inside the long field, the error is in the next one
+    // the first step (1 Ki characters) ends inside the long field, the error is in the next one
     const alone = parser({ delimiter: ",", strict: true })
-    assert.strictEqual(malformedOffset(alone.feed(`${"x".repeat(300)},"a"x\n`, true)), 304)
+    assert.strictEqual(malformedOffset(alone.feed(`${"x".repeat(1100)},"a"x\n`, true)), 1104)
     const after = parser({ delimiter: ",", strict: true })
-    assert.strictEqual(rowsOf(after.feed(`${"ab\n".repeat(50)}${"x".repeat(200)},"a"x\n`, true)).length, 50)
-    assert.strictEqual(after.error?._tag === "MalformedFile" && after.error.offset, 354)
+    assert.strictEqual(rowsOf(after.feed(`${"ab\n".repeat(50)}${"x".repeat(1000)},"a"x\n`, true)).length, 50)
+    assert.strictEqual(after.error?._tag === "MalformedFile" && after.error.offset, 1154)
   })
 
   it("after an error in the middle of a piece nothing is backlogged, so a drain loop ends", () => {
     const p = parser({ delimiter: ",", strict: true })
-    const r = p.push(`${"ab\n".repeat(50)}${"x".repeat(200)},"a"x\n${"ab\n".repeat(1000)}`, true)
+    const r = p.push(`${"ab\n".repeat(50)}${"x".repeat(1000)},"a"x\n${"ab\n".repeat(1000)}`, true)
     assert.strictEqual(rowsOf(r).length, 50)
     assert.isTrue(p.backlogged)
-    assert.strictEqual(malformedOffset(p.drain()), 354)
+    assert.strictEqual(malformedOffset(p.drain()), 1154)
     assert.isFalse(p.backlogged)
   })
 

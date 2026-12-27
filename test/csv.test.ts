@@ -703,9 +703,9 @@ describe("csv: streaming", () => {
       const chunks = await Effect.runPromise(Stream.runCollect(Stream.chunks(Csv.rows(bytes, delimiter === undefined ? {} : { delimiter }))))
       const sizes = Array.from(chunks).map((c) => c.length)
       assert.strictEqual(sizes.reduce((a, b) => a + b, 0), 100_000)
-      assert.isAtMost(sizes[0]!, Math.ceil(256 / line.length) + 1)
+      assert.isAtMost(sizes[0]!, Math.ceil(1024 / line.length) + 1)
       // the first slice in a few steps, every later one in one
-      assert.isAtMost(sizes.length, 42 + 4)
+      assert.isAtMost(sizes.length, 42 + 3)
     }
   })
 
@@ -890,7 +890,7 @@ describe("csv: workbook", () => {
 })
 
 describe("csv: a piece parsed in steps", () => {
-  // the first steps are a few hundred characters and double, so their
+  // the first steps are 1 Ki characters (or 128 rows) and grow, so their
   // edges fall all over the first rows
   const rows = Array.from({ length: 3000 }, (_, k) => [`${k}`, `q"${"x".repeat(k % 37)},\r\n${k}`, "é😀".repeat(k % 5) || "-"])
   const quoted = (v: string) => `"${v.replaceAll('"', '""')}"`

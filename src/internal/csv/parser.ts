@@ -47,10 +47,10 @@ type Phase =
   | { readonly _tag: "Failed"; readonly error: SpreadsheetError }
 
 /**
- * A piece is parsed in steps: the first step of a read is 256 characters,
- * each next one four times the last, up to 64 Ki (a whole 64 KiB slice of
- * UTF-8), and a step also ends after 4096 rows. The rows of each step are
- * handed on before the next step is parsed.
+ * A piece is parsed in steps: the first step of a read is at most 1 Ki
+ * characters and 128 rows, and each next one four times the last, up to
+ * 64 Ki characters (a whole 64 KiB slice of UTF-8) and 4096 rows. The rows
+ * of each step are handed on before the next step is parsed.
  *
  * Why: V8 decides whether a call site's objects (here the cells) are
  * allocated straight in the old generation from a sample of them, the ones
@@ -61,9 +61,13 @@ type Phase =
  * characters sniffed for the delimiter) before handing on its rows keeps
  * the whole sample alive, and a consumer that drops each row then reads up
  * to twice as slowly, with several times the heap. Small first steps let
- * those rows go early. The steps reach 64 Ki characters within the first
- * 22 Ki characters of the input, so the first slice takes 5 steps and each
- * later one a single step, unless its rows are short.
+ * those rows go early (the row bound matters for short rows, whose first
+ * Ki characters already hold hundreds of cells). The steps reach 64 Ki
+ * characters within the first 21 Ki characters of the input, so the first
+ * slice takes 4 steps and each later one a single step, unless its rows are
+ * short. Fewer, larger steps would let V8 tenure again; more of them cost
+ * consumers that yield before each chunk (such as toRecords) one yield
+ * each.
  *
  * Rows of a few characters are the other way round: a 64 KiB slice of
  * them is tens of thousands of rows, all alive until the consumer takes
@@ -72,7 +76,8 @@ type Phase =
  * longer than 16 characters (line break included) never reach it within a
  * step.
  */
-const FIRST_STEP_CHARS = 256
+const FIRST_STEP_CHARS = 1024
+const FIRST_STEP_ROWS = 128
 const STEP_GROWTH = 4
 const STEP_CHARS = 64 * 1024
 const STEP_ROWS = 4096
@@ -88,8 +93,9 @@ export class CsvParser {
   private backlog = ""
   private backlogAt = 0
   private backlogFinal = false
-  /** Characters the next step parses at most. */
+  /** Characters and rows the next step parses at most. */
   private stepChars = FIRST_STEP_CHARS
+  private stepRows = FIRST_STEP_ROWS
 
   constructor(options: ParserOptions) {
     this.options = options
@@ -177,9 +183,10 @@ export class CsvParser {
     const text = this.backlog
     const from = this.backlogAt
     const to = Math.min(text.length, from + this.stepChars)
+    // where the step stopped: `to`, or after its last row (so past `from`)
+    const at = tokenizer.parse(text, from, to, this.stepRows)
     this.stepChars = Math.min(STEP_CHARS, STEP_GROWTH * this.stepChars)
-    // where the step stopped: `to`, or after its STEP_ROWS-th row (so past `from`)
-    const at = tokenizer.parse(text, from, to)
+    this.stepRows = Math.min(STEP_ROWS, STEP_GROWTH * this.stepRows)
     const parsed = tokenizer.failure
     const last = at === text.length
     // the piece is done once all parsed, or stopped by an error
@@ -249,6 +256,8 @@ class Tokenizer implements FieldSink, LexState {
   private out: Array<Row> = []
   /** The error that stopped the current piece. */
   private error: SpreadsheetError | undefined = undefined
+  /** Rows the current step takes at most. */
+  private stepRows = Infinity
 
   private readonly options: ParserOptions
 
@@ -318,7 +327,7 @@ class Tokenizer implements FieldSink, LexState {
     this.cells = []
     this.column = 0
     // false ends the step (not an error): its rows go on first
-    return this.out.length < STEP_ROWS
+    return this.out.length < this.stepRows
   }
 
   afterQuote(at: number): boolean {
@@ -341,10 +350,11 @@ class Tokenizer implements FieldSink, LexState {
   /**
    * Tokenizes a piece from `from` to `to` (the first piece starts after
    * `start`); a piece may take several calls, each going on where the last
-   * stopped. Returns where it stopped: `to`, after `STEP_ROWS` rows, or at
-   * the first error (then in `failure`).
+   * stopped. Returns where it stopped: `to`, after `rows` rows, or at the
+   * first error (then in `failure`).
    */
-  parse(s: string, from: number, to: number): number {
+  parse(s: string, from: number, to: number, rows: number): number {
+    this.stepRows = rows
     const at = lexFields(s, from, this, this.ends, this, to)
     // error offsets count from the piece's start until it is all tokenized
     if (at === s.length) this.consumed += s.length
