@@ -4,7 +4,16 @@ import * as Result from "effect/Result"
 import { describe, expect, it } from "vitest"
 import { WorkMeter } from "../src/internal/meter.ts"
 import { type Archive, inflateBudget, type LocatedEntry, open } from "../src/internal/zip/archive.ts"
-import { crc32, CRC32_START, crc32Final, crc32Update } from "../src/internal/zip/crc32.ts"
+import {
+  crc32,
+  CRC32_START,
+  crc32Final,
+  crc32Update,
+  crc32UpdateBy,
+  crc32UpdateJs,
+  type ExtendCrc32,
+  nativeCrc32
+} from "../src/internal/zip/crc32.ts"
 import { readDirectory, type ZipEntry } from "../src/internal/zip/directory.ts"
 import type { Inflater, InflateRaw } from "../src/internal/zip/inflate.ts"
 import { SLICE_BYTES } from "../src/internal/bytes.ts"
@@ -58,6 +67,43 @@ describe("crc32", () => {
     for (const cut of [1, 2, 3, 5, 4097]) {
       expect(crc32Final(crc32Update(crc32Update(CRC32_START, data.subarray(0, cut)), data.subarray(cut)))).toBe(testCrc32(data))
     }
+  })
+
+  it("a runtime's own CRC-32 (zlib's API: final values in and out) gives the same running values", () => {
+    // zlib's API over an independent implementation: the CRC-32 of the data before, extended
+    const extend: ExtendCrc32 = (data, crc) => {
+      let c = (crc ^ 0xFFFFFFFF) >>> 0
+      // progress: i increases up to data.length
+      for (let i = 0; i < data.length; i++) {
+        c ^= data[i]!
+        // progress: k up to 8
+        for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xEDB88320 : c >>> 1
+      }
+      return (c ^ 0xFFFFFFFF) >>> 0
+    }
+    const update = crc32UpdateBy(extend)
+    const data = pseudoRandom(10_000)
+    let a = CRC32_START
+    let b = CRC32_START
+    // progress: at increases by 1, 2, ... up to data.length
+    for (let at = 0, step = 1; at < data.length; at += step, step++) {
+      const part = data.subarray(at, at + step)
+      a = update(a, part)
+      b = crc32UpdateJs(b, part)
+      expect(a).toBe(b)
+    }
+    expect(crc32Final(a)).toBe(testCrc32(data))
+    expect(update(CRC32_START, new Uint8Array(0))).toBe(CRC32_START)
+  })
+
+  it("takes Bun's CRC-32 where the runtime has it, and nothing else", () => {
+    const own = (data: Uint8Array, crc: number) => crc + data.length
+    expect(nativeCrc32({ Bun: { hash: { crc32: own } } })).toBe(own)
+    expect(nativeCrc32({ Bun: { hash: {} } })).toBeUndefined()
+    expect(nativeCrc32({ Bun: {} })).toBeUndefined()
+    expect(nativeCrc32({ Bun: { hash: { crc32: 1 } } })).toBeUndefined()
+    expect(nativeCrc32({})).toBeUndefined()
+    expect(nativeCrc32(undefined)).toBeUndefined()
   })
 })
 
