@@ -97,27 +97,105 @@ export const HOLD_BYTES = 4 * 1024 * 1024
  * damaged entry whose 64 KiB slice inflates past `HOLD_BYTES`, the output
  * kept before its error can still depend on timing.
  */
-export const inflateRawWeb: InflateRaw = (compressed) => inflateWeb(compressed, undefined)
+export const inflateRawWeb: InflateRaw = (compressed) => inflateWeb(compressed, undefined, platformDecompression)
+
+/** Makes a decompression stream: the platform's `DecompressionStream`, or a stand-in in tests. */
+export type Decompression = (format: "deflate-raw" | "gzip") => ReadableWritablePair<Uint8Array, Uint8Array<ArrayBuffer>>
+
+const platformDecompression: Decompression = (format) => new DecompressionStream(format)
 
 /**
- * The default checking inflater: the entry's deflate data in a gzip
- * envelope, `DecompressionStream("gzip")`, whose decompressor checks the
- * CRC-32 and the size natively, so this thread doesn't compute the CRC-32.
- * The 10-byte header goes in front of the first slice and the 8-byte
- * trailer (the expected CRC-32 and size) after the last, so the deflate
- * data is written in the same slices as by `inflateRawWeb`, with no extra
- * writes, and comes out in the same chunks. The last `HOLD_BACK_BYTES` of
- * output are held back until the stream ends. Any stream error (bad data,
- * a CRC-32 or size mismatch, data after the deflate end) rejects with
- * `Unchecked`.
+ * A checking inflater on `decompression`'s gzip format: the entry's deflate
+ * data in a gzip envelope, whose decompressor checks the CRC-32 and the
+ * size natively, so this thread doesn't compute the CRC-32. The 10-byte
+ * header goes in front of the first slice and the 8-byte trailer (the
+ * expected CRC-32 and size) after the last, so the deflate data is written
+ * in the same slices as by `inflateRawWeb`, with no extra writes, and comes
+ * out in the same chunks. The last `HOLD_BACK_BYTES` of output are held
+ * back until the stream ends. Any stream error (bad data, a CRC-32 or size
+ * mismatch, data after the deflate end) rejects with `Unchecked`.
+ *
+ * That holds only where the decompressor rejects any data after the first
+ * gzip member, as the plain inflater rejects data after the deflate end.
+ * Some (Bun's) decode a second member instead: an entry crafted as an
+ * empty deflate stream, gzip framing, then other deflate data would read
+ * without an error, where the plain inflater fails. So the first checking
+ * inflater asks the decompressor once whether it rejects a second member,
+ * and its first read waits for the answer. Where it doesn't, every
+ * checking inflater rejects with `Unchecked` at its first read, before
+ * any output: reads then take the plain way.
  */
-export const inflateGzipWeb: InflateChecked = (compressed, expected) => inflateWeb(compressed, expected)
+export const inflateGzipWith = (decompression: Decompression): InflateChecked => {
+  /** Whether the decompressor rejects a second gzip member, once known; the pending answer before. */
+  let strict: boolean | Promise<boolean> | undefined
+  return (compressed, expected) => {
+    if (strict === true) return inflateWeb(compressed, expected, decompression)
+    if (strict === false) return refusing
+    if (strict === undefined) {
+      strict = rejectsSecondMember(decompression).then((rejects) => {
+        strict = rejects
+        return rejects
+      })
+    }
+    const answer = strict
+    let inner: Inflater | undefined
+    let cancelled = false
+    return {
+      next: async () => {
+        if (inner === undefined) {
+          const rejects = await answer
+          if (cancelled) return undefined
+          if (!rejects) throw new Unchecked("the gzip decompressor reads past the first member")
+          inner = inflateWeb(compressed, expected, decompression)
+        }
+        return inner.next()
+      },
+      cancel: () => {
+        cancelled = true
+        inner?.cancel()
+      }
+    }
+  }
+}
+
+/** The checking inflater of a decompressor that can't vouch for an entry (see `inflateGzipWith`). */
+const refusing: Inflater = {
+  next: () => Promise.reject(new Unchecked("the gzip decompressor reads past the first member")),
+  cancel: () => {}
+}
+
+/** Two empty gzip members. */
+const TWO_MEMBERS = new Uint8Array([...GZIP_HEADER, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...GZIP_HEADER, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+/** Whether `decompression`'s gzip format rejects a second gzip member; false if it has none or fails otherwise. */
+const rejectsSecondMember = async (decompression: Decompression): Promise<boolean> => {
+  let stream: ReadableWritablePair<Uint8Array, Uint8Array<ArrayBuffer>>
+  try {
+    stream = decompression("gzip")
+  } catch {
+    return false
+  }
+  try {
+    const writer = stream.writable.getWriter()
+    writer.write(new Uint8Array(TWO_MEMBERS)).catch(() => {})
+    writer.close().catch(() => {})
+    const reader = stream.readable.getReader()
+    // progress: each read takes a chunk or ends (done or error)
+    while (!(await reader.read()).done);
+    return false
+  } catch {
+    return true
+  }
+}
+
+/** The default checking inflater: `inflateGzipWith` on the platform's `DecompressionStream`. */
+export const inflateGzipWeb: InflateChecked = inflateGzipWith(platformDecompression)
 
 /** The default inflate implementation. */
 export const defaultInflate: Inflate = { raw: inflateRawWeb, checked: inflateGzipWeb }
 
-const inflateWeb = (compressed: Uint8Array, expected: Expected | undefined): Inflater => {
-  const stream = new DecompressionStream(expected === undefined ? "deflate-raw" : "gzip")
+const inflateWeb = (compressed: Uint8Array, expected: Expected | undefined, decompression: Decompression): Inflater => {
+  const stream = decompression(expected === undefined ? "deflate-raw" : "gzip")
   /** How much output is held back (see `HOLD_BACK_BYTES`). */
   const holdBack = expected === undefined ? 0 : HOLD_BACK_BYTES
   const writer = stream.writable.getWriter()
