@@ -6,7 +6,11 @@
  * differ, so a reader that recognises those shapes tries and fails on
  * every one of them. `small` reads a 20-row sheet 500 times (the cost of
  * each call). Not a test: the numbers depend on the machine and its load.
- * Run: node scripts/bench/xlsx-details.ts [shape...]
+ * Run: node [--expose-gc] scripts/bench/xlsx-details.ts [shape...]
+ * With --expose-gc, the garbage of building each shape's input is collected
+ * before it is timed: without it, a full collection of that garbage (a few
+ * ms with the 200 000-row sheet's) can land in a timed call and be its
+ * longest pause.
  */
 import { Effect } from "effect"
 import * as Workbook from "../../src/Workbook.ts"
@@ -85,6 +89,8 @@ const result: Record<string, number> = {}
 // progress: one shape per iteration
 for (const shape of shapes) {
   const wb = await Effect.runPromise(Xlsx.read(await build(shape)))
+  // only there with --expose-gc (see above)
+  globalThis.gc?.()
   let maxGap = 0
   let last = performance.now()
   const timer = setInterval(() => {
