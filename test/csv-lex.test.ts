@@ -192,18 +192,21 @@ describe("csv lexer", () => {
     ])
   })
 
-  it("stops at once when the sink says so, at any event", () => {
-    const text = 'a,"b""c"x\r\nd\n'
-    const whole = new Recorder()
-    const all = lex([text], [","], whole).events
-    assert.strictEqual(whole.calls, 9)
-    // progress: k increases up to the number of sink calls
-    for (let k = 0; k < whole.calls; k++) {
-      const sink = new Recorder(k)
-      lex([text], [","], sink)
-      assert.strictEqual(sink.calls, k + 1, `stopped after call ${k}`)
-      // what was reported before the stop is a prefix of the full run
-      assert.deepStrictEqual(sink.events, all.slice(0, sink.events.length))
+  it("stops at once when the sink says so, at any event, reading or searching for field ends", () => {
+    const text = 'a,"b""c"x\r\nd\nlong field,e\n'
+    // progress: two passes
+    for (const search of [false, true]) {
+      const whole = new Recorder()
+      const all = lex([text], [","], whole, search).events
+      assert.strictEqual(whole.calls, 12)
+      // progress: k increases up to the number of sink calls
+      for (let k = 0; k < whole.calls; k++) {
+        const sink = new Recorder(k)
+        lex([text], [","], sink, search)
+        assert.strictEqual(sink.calls, k + 1, `stopped after call ${k}`)
+        // what was reported before the stop is a prefix of the full run
+        assert.deepStrictEqual(sink.events, all.slice(0, sink.events.length))
+      }
     }
     // afterQuote returning false stops too
     const strict = new Recorder(-1, false)
