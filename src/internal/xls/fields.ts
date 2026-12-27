@@ -149,7 +149,75 @@ export const readString = (data: Uint8Array, at: number, text: Text, countBytes:
   const failed = measure(data, at, text, countBytes)
   if (failed !== undefined) return failed
   const chars = data.subarray(extent.chars, extent.charsEnd)
-  return ok(text.biff8 ? chars8(chars, extent.wide) : text.decoder.decode(chars), extent.end)
+  return ok(text.biff8 ? chars8(chars, extent.wide) : codePageText(chars, text.decoder), extent.end)
+}
+
+/**
+ * The encodings among `codepageLabel`'s (as `TextDecoder.encoding` names
+ * them) in which every byte is one character.
+ */
+const SINGLE_BYTE = new Set([
+  "windows-874", "windows-1250", "windows-1251", "windows-1252", "windows-1253", "windows-1254", "windows-1255", "windows-1256",
+  "windows-1257", "windows-1258", "iso-8859-2", "iso-8859-3", "iso-8859-4", "iso-8859-5", "iso-8859-6", "iso-8859-7", "iso-8859-8",
+  "iso-8859-10", "iso-8859-13", "iso-8859-14", "iso-8859-15", "iso-8859-16", "ibm866", "koi8-r", "koi8-u", "macintosh"
+])
+
+/** Every byte value, in order. */
+const ALL_BYTES = Uint8Array.from({ length: 256 }, (_, k) => k)
+
+/**
+ * The character of each byte in a single-byte encoding, by encoding name
+ * (`undefined`: not a single-byte one), each made once: the decoder's own
+ * reading of every byte value.
+ */
+const byteTables = new Map<string, ReadonlyArray<number> | undefined>()
+
+const byteTable = (decoder: TextDecoder): ReadonlyArray<number> | undefined => {
+  const name = decoder.encoding
+  if (byteTables.has(name)) return byteTables.get(name)
+  let table: Array<number> | undefined
+  if (SINGLE_BYTE.has(name)) {
+    const text = decoder.decode(ALL_BYTES)
+    // one character per byte, as these encodings decode
+    if (text.length === 256) table = Array.from(text, (c) => c.charCodeAt(0))
+  }
+  byteTables.set(name, table)
+  return table
+}
+
+/** The decoder `codePageText` looked up last, and its byte table. */
+let lastDecoder: TextDecoder | undefined
+let lastTable: ReadonlyArray<number> | undefined
+
+/**
+ * The shortest string of code-page bytes `codePageText` hands to the
+ * decoder rather than putting it together from its byte table: a
+ * `TextDecoder` call costs about half a microsecond for a short string of
+ * a single-byte code page with a byte past ASCII, many times a table
+ * lookup per byte and `String.fromCharCode`.
+ */
+const DECODER_BYTES = 64
+
+/** The character codes of one short string, by its length, as `decodeWide` keeps them: each overwritten whole before use. */
+const codesByLength: Array<Array<number> | undefined> = []
+
+/**
+ * A BIFF5 string's bytes, in the workbook's code page, as text: what
+ * `decoder` gives. A short string in a single-byte code page is put
+ * together from that code page's byte table instead.
+ */
+const codePageText = (bytes: Uint8Array, decoder: TextDecoder): string => {
+  if (decoder !== lastDecoder) {
+    lastDecoder = decoder
+    lastTable = byteTable(decoder)
+  }
+  const table = lastTable
+  const n = bytes.length
+  if (table === undefined || n >= DECODER_BYTES) return decoder.decode(bytes)
+  const codes = (codesByLength[n] ??= new Array<number>(n).fill(0))
+  // progress: k increases by one up to n
+  for (let k = 0; k < n; k++) codes[k] = table[bytes[k]!]!
+  return String.fromCharCode.apply(null, codes)
 }
 
 /** How `readString` would fail on the string at `at`, found without decoding it; undefined if it would read. */
