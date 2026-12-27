@@ -212,13 +212,20 @@ class Tokenizer implements FieldSink, LexState {
     return false
   }
 
+  /**
+   * Stops lexing at a limit. Kept out of the sink methods below: the lexer's
+   * hot loop takes them in whole only while they are small (V8 inlines up to
+   * a total size of code), and building the error is most of their code.
+   */
+  private exceeded(limit: string, max: number, actual: number): false {
+    return this.fail(new LimitExceeded({ limit, max, actual }))
+  }
+
   text(s: string, from: number, to: number): boolean {
     this.field += s.slice(from, to)
     this.textChars += to - from
     const max = this.options.limits.maxStringLength
-    return this.field.length > max
-      ? this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: this.field.length }))
-      : true
+    return this.field.length > max ? this.exceeded("maxStringLength", max, this.field.length) : true
   }
 
   endField(s: string, from: number, to: number): boolean {
@@ -227,23 +234,17 @@ class Tokenizer implements FieldSink, LexState {
     if (to > from) {
       value = value.length === 0 ? s.slice(from, to) : value + s.slice(from, to)
       const max = this.options.limits.maxStringLength
-      if (value.length > max) {
-        return this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: value.length }))
-      }
+      if (value.length > max) return this.exceeded("maxStringLength", max, value.length)
     }
     const column = this.column
     const maxColumns = this.options.limits.maxColumns
-    if (column >= maxColumns) {
-      return this.fail(new LimitExceeded({ limit: "maxColumns", max: maxColumns, actual: column + 1 }))
-    }
+    if (column >= maxColumns) return this.exceeded("maxColumns", maxColumns, column + 1)
     this.column = column + 1
     this.field = ""
     // An empty field emits no cell; every emitted cell counts.
     if (value.length === 0) return true
     const maxCells = this.options.limits.maxCellsPerSheet
-    if (++this.cellCount > maxCells) {
-      return this.fail(new LimitExceeded({ limit: "maxCellsPerSheet", max: maxCells, actual: this.cellCount }))
-    }
+    if (++this.cellCount > maxCells) return this.exceeded("maxCellsPerSheet", maxCells, this.cellCount)
     this.cells.push(this.options.inferTypes ? infer(column, value) : Cell.text(column, value))
     return true
   }
@@ -251,9 +252,7 @@ class Tokenizer implements FieldSink, LexState {
   endRecord(): boolean {
     const index = this.rowIndex
     const maxRows = this.options.limits.maxRows
-    if (index >= maxRows) {
-      return this.fail(new LimitExceeded({ limit: "maxRows", max: maxRows, actual: index + 1 }))
-    }
+    if (index >= maxRows) return this.exceeded("maxRows", maxRows, index + 1)
     this.out.push({ index, hidden: false, cells: this.cells })
     this.rowIndex = index + 1
     this.cells = []
