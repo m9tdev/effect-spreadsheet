@@ -104,7 +104,7 @@ describe("xlsx: a sheet part in one piece", () => {
       }
     }
     const limits = SpreadsheetLimits.defaults
-    const archive = Result.getOrThrow(open(await buildZip([{ name: "sheet1.xml", data: part }]), limits, onePiece))
+    const archive = Result.getOrThrow(open(await buildZip([{ name: "sheet1.xml", data: part }]), limits, { raw: onePiece }))
     const context = { part: "sheet1.xml", strings: undefined, styles: NO_STYLES, date1904: false, limits }
     let rows = 0
     let maxPerPull = 0
