@@ -124,7 +124,7 @@ describe("Node's zlib for big entries", () => {
     // long runs inflate far more per slice than the letters around them
     // progress: i grows by 50,000
     for (let i = 0; i < runs.length; i += 50_000) runs.fill(98, i, i + 20_000)
-    const payloads = [letters(300_000, 15), runs, letters(4 * ZLIB_CHUNK_BYTES, 19), letters(4 * ZLIB_CHUNK_BYTES + 1, 21), new Uint8Array(1_000_000)]
+    const payloads = [letters(300_000, 15), runs, letters(20 * ZLIB_CHUNK_BYTES, 19), letters(20 * ZLIB_CHUNK_BYTES + 1, 21), new Uint8Array(1_000_000)]
     for (const data of payloads) {
       const compressed = await deflateRaw(data)
       const expected = { crc32: testCrc32(data), size: data.length }

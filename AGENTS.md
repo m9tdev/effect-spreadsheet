@@ -8,7 +8,7 @@ Read PLAN.md first. This is the project's rulebook.
   dev. The library has to run in Node, in workers, and in browsers: no
   `node:` imports and no native deps under `src/`. Use web-standard APIs
   (`TextDecoder`, `DecompressionStream`, `Uint8Array`/`DataView`). One
-  exception: in Node, the first read of a big zip entry (64 KiB or more)
+  exception: in Node, the first read of a big zip entry (over 256 KiB)
   inflates through Node's own zlib streams, reached through
   `process.getBuiltinModule` (not an import), because Node's
   `DecompressionStream` hands out 16 KiB chunks through web-stream

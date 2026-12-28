@@ -242,10 +242,11 @@ export const nodeZlib = (runtime: ZlibRuntime): NodeZlib | undefined => {
 
 /**
  * The smallest declared size `inflateGzipZlib` inflates through Node's
- * zlib. Smaller entries keep the other inflater: for them the set-up of a
- * stream counts for more than its chunks.
+ * zlib: just over 256 KiB. Smaller entries keep the other inflater: for
+ * them the set-up of a stream counts for more than its chunks, and a part
+ * that small is better inflated in one call than by any stream.
  */
-export const ZLIB_MIN_BYTES = 64 * 1024
+export const ZLIB_MIN_BYTES = 256 * 1024 + 1
 
 /**
  * The size of the zlib stream's output buffers: 16 KiB, as in Node's
