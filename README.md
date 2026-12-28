@@ -2,7 +2,7 @@
 
 Effect v4 library for reading spreadsheet files (CSV, XLSX, XLS, XLSB, ...) with its own pure-TypeScript parsers. Work in progress; see PLAN.md. Today CSV/delimited text, XLSX/XLSM, XLS (BIFF8 and BIFF5) and XLSB read; the other formats are detected and fail with `UnsupportedFormat`.
 
-It runs in Node, workers and browsers (web-standard APIs only). Every loop has a progress measure, every resource has a limit, and bad input fails with a typed `SpreadsheetError`.
+It runs in Node, workers and browsers, on web-standard APIs (in Node it also inflates big zip entries with Node's own zlib, which it reaches without an import). Every loop has a progress measure, every resource has a limit, and bad input fails with a typed `SpreadsheetError`.
 
 ## Usage
 

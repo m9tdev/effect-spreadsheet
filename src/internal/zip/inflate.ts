@@ -1,7 +1,9 @@
 /**
  * Raw-deflate decompression behind one small interface, so another
  * implementation (e.g. a TypeScript inflate) can replace the default one.
- * The default uses the web-standard `DecompressionStream`.
+ * The default uses the web-standard `DecompressionStream`; in Node, an
+ * entry's first, checked read of at least `ZLIB_MIN_BYTES` goes through
+ * Node's own zlib streams instead (see `inflateGzipZlib`).
  *
  * @internal
  */
@@ -181,11 +183,218 @@ const rejectsSecondMember = async (decompression: Decompression): Promise<boolea
   }
 }
 
-/** The default checking inflater: `inflateGzipWith` on the platform's `DecompressionStream`. */
+/** The checking inflater on the platform's `DecompressionStream`: `inflateGzipWith` on it. */
 export const inflateGzipWeb: InflateChecked = inflateGzipWith(platformDecompression)
 
+/** A zlib stream of Node's, as far as `inflateGzipZlib` uses it. */
+export interface ZlibStream {
+  on(event: "data", listener: (chunk: Uint8Array) => void): unknown
+  on(event: "end", listener: () => void): unknown
+  on(event: "error", listener: (error: unknown) => void): unknown
+  write(chunk: Uint8Array, callback: (error?: unknown) => void): unknown
+  end(): unknown
+  pause(): unknown
+  resume(): unknown
+  destroy(): unknown
+}
+
+/** Node's `node:zlib`, as far as `inflateGzipZlib` uses it. */
+export interface NodeZlib {
+  readonly createGunzip: (options: { readonly chunkSize: number; readonly rejectGarbageAfterEnd: true }) => ZlibStream
+  readonly gunzipSync: (data: Uint8Array, options: { readonly rejectGarbageAfterEnd: true }) => Uint8Array
+}
+
+/** The runtime, as far as `nodeZlib` looks at it. */
+export interface ZlibRuntime {
+  readonly process?: {
+    readonly versions?: { readonly node?: unknown; readonly bun?: unknown }
+    readonly getBuiltinModule?: (name: string) => unknown
+  }
+  readonly Deno?: unknown
+}
+
+/**
+ * Node's zlib, where the runtime is Node and its gunzip can be trusted
+ * with the gzip envelope: undefined in Bun and Deno (their own
+ * `DecompressionStream` costs little), without `process.getBuiltinModule`
+ * (so without an import), or where gunzip decodes a second member even
+ * with `rejectGarbageAfterEnd` (before Node 24.19, which ignores the
+ * option): a crafted entry would then read without the error the plain
+ * inflater gives (see `inflateGzipWith`).
+ */
+export const nodeZlib = (runtime: ZlibRuntime): NodeZlib | undefined => {
+  const node = runtime.process
+  if (node === undefined || runtime.Deno !== undefined || typeof node.versions?.node !== "string" || node.versions.bun !== undefined) return undefined
+  if (typeof node.getBuiltinModule !== "function") return undefined
+  try {
+    const zlib = node.getBuiltinModule("node:zlib") as Partial<NodeZlib> | undefined
+    if (typeof zlib?.createGunzip !== "function" || typeof zlib.gunzipSync !== "function") return undefined
+    try {
+      zlib.gunzipSync(TWO_MEMBERS, { rejectGarbageAfterEnd: true })
+      return undefined
+    } catch {
+      return zlib as NodeZlib
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The smallest declared size `inflateGzipZlib` inflates through Node's
+ * zlib. Smaller entries keep the other inflater: for them the set-up of a
+ * stream counts for more than its chunks.
+ */
+export const ZLIB_MIN_BYTES = 64 * 1024
+
+/**
+ * The size of the zlib stream's output buffers: 16 KiB, as in Node's
+ * `DecompressionStream`, a web-stream wrapper around the same zlib. A
+ * zlib stream hands out what its buffer holds when the buffer is full or
+ * a write's input is used up, so with the same buffers and the same
+ * slices written its chunks are `DecompressionStream`'s: a read gets the
+ * same pieces, the same work between two yields and the same errors. What
+ * it saves is the adapters' promises and queues each chunk passes through
+ * on the main thread.
+ */
+export const ZLIB_CHUNK_BYTES = 16 * 1024
+
+/**
+ * A checking inflater on Node's zlib for entries declared at least
+ * `ZLIB_MIN_BYTES`, and `smaller` for the others. It works as
+ * `inflateGzipWith` does on the same zlib (Node's `DecompressionStream` is
+ * a web-stream wrapper around it): the entry's deflate data in a gzip
+ * envelope, written in the same slices (the next one as soon as the one
+ * before is taken in), with
+ * `rejectGarbageAfterEnd`, so data after the deflate end fails; the last
+ * `HOLD_BACK_BYTES` of output held back until the stream ends; at most
+ * about `HOLD_BYTES` held ahead of the reader; and any error is `Unchecked`.
+ * Its chunks are the ones `inflateGzipWith` gives in Node (see
+ * `ZLIB_CHUNK_BYTES`).
+ */
+export const inflateGzipZlib = (zlib: NodeZlib, smaller: InflateChecked): InflateChecked => (compressed, expected) =>
+  expected.size < ZLIB_MIN_BYTES ? smaller(compressed, expected) : inflateZlib(zlib, compressed, expected)
+
+/** The checking inflater for this runtime, chosen at the first read that needs one. */
+let platformChecked: InflateChecked | undefined
+
+/**
+ * The default checking inflater: `inflateGzipZlib` where `nodeZlib` finds
+ * Node's zlib, `inflateGzipWeb` everywhere else.
+ */
+export const inflateCheckedDefault: InflateChecked = (compressed, expected) => {
+  if (platformChecked === undefined) {
+    const zlib = nodeZlib(globalThis as ZlibRuntime)
+    platformChecked = zlib === undefined ? inflateGzipWeb : inflateGzipZlib(zlib, inflateGzipWeb)
+  }
+  return platformChecked(compressed, expected)
+}
+
 /** The default inflate implementation. */
-export const defaultInflate: Inflate = { raw: inflateRawWeb, checked: inflateGzipWeb }
+export const defaultInflate: Inflate = { raw: inflateRawWeb, checked: inflateCheckedDefault }
+
+const inflateZlib = (zlib: NodeZlib, compressed: Uint8Array, expected: Expected): Inflater => {
+  const stream = zlib.createGunzip({ chunkSize: ZLIB_CHUNK_BYTES, rejectGarbageAfterEnd: true })
+  /** Output taken off the stream, not handed out yet, and its size. */
+  const ready: Array<Uint8Array> = []
+  let held = 0
+  let state: { readonly _tag: "Open" } | { readonly _tag: "Ended" } | { readonly _tag: "Failed"; readonly error: Unchecked } = {
+    _tag: "Open"
+  }
+  /** Bytes taken off the stream, and bytes handed out, so far. */
+  let taken = 0
+  let handed = 0
+  /** Whether the first ready chunk can be handed out: at least `HOLD_BACK_BYTES` came after it, or the stream ended well. */
+  const releasable = () => ready.length > 0 && (state._tag === "Ended" || handed + ready[0]!.length + HOLD_BACK_BYTES <= taken)
+  /** Compressed bytes written so far, and whether writing has started (at the first read). */
+  let at = 0
+  let started = false
+  let paused = false
+  let cancelled = false
+  /** Wakes `next` when a chunk arrives or the stream ends. */
+  let wakeNext: (() => void) | undefined
+  const notifyNext = () => {
+    const wake = wakeNext
+    wakeNext = undefined
+    wake?.()
+  }
+  stream.on("data", (chunk) => {
+    if (cancelled) return // nothing read after a cancel is handed out
+    ready.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.length))
+    taken += chunk.length
+    held += chunk.length
+    // with nothing releasable the reader would take nothing: read on
+    // (held is then under HOLD_BACK_BYTES plus one chunk)
+    if (held >= HOLD_BYTES && releasable() && !paused) {
+      paused = true
+      stream.pause()
+    }
+    notifyNext()
+  })
+  stream.on("end", () => {
+    if (state._tag === "Open") state = { _tag: "Ended" }
+    notifyNext()
+  })
+  stream.on("error", (error) => {
+    if (state._tag === "Open") state = { _tag: "Failed", error: new Unchecked(String(error)) }
+    notifyNext()
+  })
+  /**
+   * Writes the next slice, or ends the stream after the last one. Errors
+   * surface as the stream's. Once the stream has taken a slice in (all its
+   * output is out), the next one is written: the decompressor then goes on
+   * with it without waiting for the reader to run dry, which would leave
+   * both threads idle in turn at each slice. The stream takes nothing in
+   * while it is paused and its own buffer is full, so the output still
+   * runs at most about `HOLD_BYTES` ahead of the reader.
+   */
+  const feed = () => {
+    if (at < compressed.length) {
+      const slice = compressed.subarray(at, Math.min(compressed.length, at + FEED_BYTES))
+      const first = at === 0
+      at += slice.length
+      stream.write(enveloped(slice, first, at === compressed.length, expected), (error) => {
+        // a failed write stops the input; the error comes as the stream's
+        if (error == null && !cancelled && state._tag === "Open") feed()
+      })
+    } else {
+      // (with no deflate data at all, nothing is written: the stream fails at its end)
+      stream.end()
+    }
+  }
+  return {
+    next: async () => {
+      // progress: each wait ends with a chunk taken or the end
+      while (true) {
+        if (releasable()) {
+          const chunk = ready.shift()!
+          handed += chunk.length
+          held -= chunk.length
+          if (paused && (held < HOLD_BYTES || !releasable())) {
+            paused = false
+            stream.resume()
+          }
+          return chunk
+        }
+        if (state._tag === "Failed") throw state.error // what is held back is dropped
+        if (state._tag === "Ended" || cancelled) return undefined
+        if (!started) {
+          started = true
+          feed()
+        }
+        await new Promise<void>((resolve) => {
+          wakeNext = resolve
+        })
+      }
+    },
+    cancel: () => {
+      if (cancelled) return
+      cancelled = true
+      stream.destroy()
+      notifyNext()
+    }
+  }
+}
 
 const inflateWeb = (compressed: Uint8Array, expected: Expected | undefined, decompression: Decompression): Inflater => {
   const stream = decompression(expected === undefined ? "deflate-raw" : "gzip")
