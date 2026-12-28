@@ -103,6 +103,25 @@ describe("Node's zlib for big entries", () => {
     expect(made).toContain("gzip")
   })
 
+  it("the default checking inflater looks for Node's zlib only at the first entry of at least ZLIB_MIN_BYTES", async () => {
+    vi.resetModules()
+    const fresh = await import("../src/internal/zip/inflate.ts")
+    const spy = vi.spyOn(process, "getBuiltinModule")
+    try {
+      const small = letters(fresh.ZLIB_MIN_BYTES - 1, 25)
+      const smallRead = await drain(fresh.inflateCheckedDefault(await deflateRaw(small), { crc32: testCrc32(small), size: small.length }))
+      expect(Buffer.compare(smallRead.bytes, small)).toBe(0)
+      expect(spy.mock.calls.filter(([name]) => name === "node:zlib")).toEqual([])
+      const big = letters(fresh.ZLIB_MIN_BYTES, 27)
+      const bigRead = await drain(fresh.inflateCheckedDefault(await deflateRaw(big), { crc32: testCrc32(big), size: big.length }))
+      expect(Buffer.compare(bigRead.bytes, big)).toBe(0)
+      expect(spy.mock.calls.filter(([name]) => name === "node:zlib").length).toBe(1)
+    } finally {
+      spy.mockRestore()
+      vi.resetModules()
+    }
+  })
+
   it("entries declared under ZLIB_MIN_BYTES go to the other inflater, from ZLIB_MIN_BYTES on to zlib", async () => {
     const data = letters(ZLIB_MIN_BYTES, 9)
     const compressed = await deflateRaw(data)

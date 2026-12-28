@@ -281,9 +281,12 @@ let platformChecked: InflateChecked | undefined
 
 /**
  * The default checking inflater: `inflateGzipZlib` where `nodeZlib` finds
- * Node's zlib, `inflateGzipWeb` everywhere else.
+ * Node's zlib, `inflateGzipWeb` everywhere else. The runtime is only looked
+ * at for an entry of at least `ZLIB_MIN_BYTES`, so reading a workbook of
+ * small parts doesn't load Node's zlib.
  */
 export const inflateCheckedDefault: InflateChecked = (compressed, expected) => {
+  if (expected.size < ZLIB_MIN_BYTES) return inflateGzipWeb(compressed, expected)
   if (platformChecked === undefined) {
     const zlib = nodeZlib(globalThis as ZlibRuntime)
     platformChecked = zlib === undefined ? inflateGzipWeb : inflateGzipZlib(zlib, inflateGzipWeb)
