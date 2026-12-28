@@ -1,7 +1,7 @@
 import * as Result from "effect/Result"
 import fc from "fast-check"
 import { describe, expect, it } from "vitest"
-import { bomEncoding, detectEncoding, firstInvalidUtf8, TextInput } from "../src/internal/text.ts"
+import { bomEncoding, copiesDecoded, detectEncoding, firstInvalidUtf8, TextInput } from "../src/internal/text.ts"
 
 /** Whether a fatal `TextDecoder` accepts `bytes` (in stream mode unless `complete`). */
 const platformValid = (bytes: Uint8Array, complete: boolean): boolean => {
@@ -315,5 +315,56 @@ describe("text: TextInput", () => {
     // auto detection holds the whole short input back, so it is decoded when the input ends
     const auto = new TextInput<number | undefined>({ detect: "bom-utf16-utf8-1252", fatal: true, invalid: (offset) => offset })
     expect(run(auto, [bytes(0xEF, 0xBB, 0xBF, 0x41, 0xFF)])).toEqual({ invalid: 4 })
+  })
+})
+
+describe("text: decoded copies", () => {
+  it("copies decoded text in Chromium-based browsers only", () => {
+    const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+    const agents: Array<[unknown, boolean]> = [
+      [chrome, true],
+      [`${chrome} Edg/147.0.0.0`, true],
+      ["Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36", true],
+      ["Mozilla/5.0 (Linux; Android 14; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/147.0.0.0 Mobile Safari/537.36", true],
+      ["Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefox/148.0", false],
+      ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", false],
+      // Chrome on iOS runs on WebKit
+      ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/147.0.0.0 Mobile/15E148 Safari/604.1", false],
+      ["Node.js/24", false],
+      ["Bun/1.4.5", false],
+      [undefined, false]
+    ]
+    for (const [agent, copies] of agents) expect(copiesDecoded(agent), String(agent)).toBe(copies)
+  })
+
+  it("a copy is the same text piece by piece, surrogate pairs and U+FEFF included, however the input is split", () => {
+    const utf16le = (text: string) => {
+      const out = new Uint8Array(text.length * 2)
+      for (let i = 0; i < text.length; i++) {
+        out[2 * i] = text.charCodeAt(i) & 0xFF
+        out[2 * i + 1] = text.charCodeAt(i) >> 8
+      }
+      return out
+    }
+    /** What each push and the end return, with copies on or off. */
+    const pieces = (copy: boolean, encoding: string, input: ReadonlyArray<Uint8Array>) => {
+      const text = new TextInput({ detect: "bom-only", encoding, fatal: false, copy })
+      return [...input.map((piece) => Result.getOrThrow(text.push(piece))), Result.getOrThrow(text.end())]
+    }
+    // U+FEFF and astral characters (a surrogate pair each) where pieces start and end
+    const char = fc.constantFrom("a", "é", "\uFEFF", "\u{1F600}", "<", "\u{10FFFF}", "\uFFFD")
+    fc.assert(
+      fc.property(fc.array(char, { maxLength: 24 }), fc.array(fc.nat(), { maxLength: 6 }), (chars, cuts) => {
+        const text = chars.join("")
+        for (const [encoding, bytes] of [["utf-8", new TextEncoder().encode(text)], ["utf-16le", utf16le(text)]] as const) {
+          const input = split(bytes, cuts)
+          const copied = pieces(true, encoding, input)
+          expect(copied).toEqual(pieces(false, encoding, input))
+          // a leading U+FEFF is the byte-order mark; every other one is text
+          expect(copied.join("")).toBe(text.startsWith("\uFEFF") ? text.slice(1) : text)
+        }
+      }),
+      { numRuns: 2000 }
+    )
   })
 })
