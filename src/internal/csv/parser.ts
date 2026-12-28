@@ -25,7 +25,8 @@ import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { Row } from "../../Workbook.ts"
 import {
   type FieldEnds,
-  FieldEndSearch,
+  type FieldEndSearch,
+  fieldEndSearch,
   fieldEndsOf,
   type FieldSink,
   lexFields,
@@ -283,7 +284,7 @@ class Tokenizer implements FieldSink, LexState {
     const rowIndex = this.rowIndex
     const fields = this.fields
     if (this.search) {
-      const search = this.endSearch ??= new FieldEndSearch(String.fromCharCode(this.delimiter))
+      const search = this.endSearch ??= fieldEndSearch(String.fromCharCode(this.delimiter))
       search.begin()
       lexFieldsSearching(s, from, this, this.ends, this, search)
     } else {

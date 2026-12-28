@@ -121,10 +121,10 @@ export interface FieldSink {
  * new string.
  */
 export class FieldEndSearch {
-  private readonly delimiter: string
-  private nextDelimiter = -1
-  private nextLF = -1
-  private nextCR = -1
+  protected readonly delimiter: string
+  protected nextDelimiter = -1
+  protected nextLF = -1
+  protected nextCR = -1
   /** `delimiter`: the one character in the lexer's `ends` besides CR and LF. */
   constructor(delimiter: string) {
     this.delimiter = delimiter
@@ -162,6 +162,67 @@ export class FieldEndSearch {
     return cr < j ? cr : j
   }
 }
+
+/**
+ * `FieldEndSearch`, with the usual delimiters (those the delimiter guess
+ * picks from) searched for as literals: JavaScriptCore finds a
+ * one-character literal about 3 ns per call sooner than the same character
+ * in a variable (5 against 8 ns per field in Bun), a third of a search's
+ * cost. Only Bun gets it (see `fieldEndSearch`): with it WebKit read
+ * large CSV files no faster and Firefox 2 to 7% slower, so the others keep
+ * the plain search.
+ */
+export class LiteralFieldEndSearch extends FieldEndSearch {
+  private readonly code: number
+  constructor(delimiter: string) {
+    super(delimiter)
+    this.code = delimiter.charCodeAt(0)
+  }
+
+  override end(s: string, i: number): number {
+    const n = s.length
+    let d = this.nextDelimiter
+    if (d < i) {
+      const code = this.code
+      d = code === 0x2C
+        ? s.indexOf(",", i)
+        : code === 0x09
+        ? s.indexOf("\t", i)
+        : code === 0x3B
+        ? s.indexOf(";", i)
+        : code === 0x7C
+        ? s.indexOf("|", i)
+        : s.indexOf(this.delimiter, i)
+      if (d < 0) d = n
+      this.nextDelimiter = d
+    }
+    let lf = this.nextLF
+    if (lf < i) {
+      lf = s.indexOf("\n", i)
+      if (lf < 0) lf = n
+      this.nextLF = lf
+    }
+    let cr = this.nextCR
+    if (cr < i) {
+      cr = s.indexOf("\r", i)
+      if (cr < 0) cr = n
+      this.nextCR = cr
+    }
+    const j = d < lf ? d : lf
+    return cr < j ? cr : j
+  }
+}
+
+/** Whether the runtime is Bun, which gets `LiteralFieldEndSearch`. */
+const LITERALS = (globalThis as { readonly Bun?: unknown }).Bun !== undefined
+
+/**
+ * The field-end search for `delimiter`: `LiteralFieldEndSearch` in Bun,
+ * `FieldEndSearch` elsewhere. A runtime makes only one of them, so the
+ * lexer's call stays monomorphic.
+ */
+export const fieldEndSearch = (delimiter: string, literals: boolean = LITERALS): FieldEndSearch =>
+  literals ? new LiteralFieldEndSearch(delimiter) : new FieldEndSearch(delimiter)
 
 /**
  * Lexes `s` from `from`, reporting to `sink` and keeping its place in
