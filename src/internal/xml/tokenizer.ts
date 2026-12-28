@@ -42,7 +42,9 @@
  * (no events from inside it, nor its end tag), for its text to be collected
  * (handed to `close`, bounded as a whole by `maxStringLength`), or for its
  * text to be left out of collected text. Skipped content is still read and
- * checked like any other.
+ * checked like any other. It can also have runs of an element's content
+ * that it has no use for passed over by a pattern (`XmlElement.skipRuns`):
+ * the pattern then vouches for what it matches.
  *
  * Cost: every character is examined a bounded number of times (counted in
  * `work`, and handed to the work meter after each piece); a token split
@@ -92,7 +94,66 @@ export interface XmlElement {
    * tags get `undefined`). Unlike `skip`, the events still come.
    */
   readonly omitText: () => void
+  /**
+   * Passes over runs of the element's direct content that the handler has
+   * no use for (see `Runs`): at a `<` directly inside the element, past
+   * the runs' `from` and followed by their `lead`'s second character,
+   * their `pattern` is tried on the next `RUN_WINDOW` characters of the
+   * piece, and what it matches is passed over without events, as one step.
+   * After tries that match nothing, the next ones are passed up, more of
+   * them each time (up to `RUN_BACKOFF`), until one matches: content that
+   * keeps missing costs few tries. When `maxXmlDepth` leaves less room
+   * than the runs' `depth`, or an enclosing element's text is collected,
+   * this does nothing.
+   */
+  readonly skipRuns: (runs: Runs) => void
 }
+
+/**
+ * Runs of an element's content to pass over (`XmlElement.skipRuns`). For
+ * every string `pattern` matches (sticky, from a `<`), the caller
+ * guarantees:
+ * - it starts with `lead` (`<` and at least one character: only the
+ *   second is compared before a try);
+ * - the tokenizer accepts it under the limits in force: well-formed
+ *   elements and text, unique attribute names, no references, each value,
+ *   text and stretch of markup within `maxStringLength`, each tag within
+ *   `maxXmlAttributes`;
+ * - it goes at most `depth` levels below the element;
+ * - the handler would take its events without an effect, and with no
+ *   error.
+ * So passing over it gives the same result as reading it, and a try
+ * passed up only leaves the content to the usual scan.
+ */
+export interface Runs {
+  readonly lead: string
+  readonly pattern: RegExp
+  readonly depth: number
+  /** The characters of the document before which nothing is tried (a pattern's first try compiles it). */
+  readonly from: number
+}
+
+/** The most tries passed up after a miss (see `XmlElement.skipRuns`). */
+export const RUN_BACKOFF = 63
+
+/** Runs asked for in a document, and the tries passed up after misses: shared by every element they are asked for. */
+interface RunState {
+  readonly runs: Runs
+  /** The lead's second character (after the `<`) and the runs' `from`. */
+  readonly second: number
+  readonly from: number
+  /** Tries to pass up before the next one. */
+  skip: number
+  /** Tries passed up after the last miss: 0 after a match, then 1, 3, 7, ... up to `RUN_BACKOFF`. */
+  wait: number
+}
+
+/**
+ * The most characters a run's pattern is tried on at once
+ * (`XmlElement.skipRuns`): it bounds the engine's backtracking and the
+ * work of one try, whatever the size of the piece. A match ends inside it.
+ */
+export const RUN_WINDOW = 16_384
 
 /**
  * Receives tokens. Names are local names (any `prefix:` removed); attribute
@@ -265,6 +326,23 @@ export class XmlTokenizer implements XmlElement {
   /** What `open` asked for the element it was handed ("none" outside `open`). */
   private request: "none" | "skip" | "collect" | "omit" = "none"
   private requestPrior = 0
+  /** The runs `open` asked to pass over, or undefined. */
+  private requestRuns: Runs | undefined
+  /** The state of each runs asked for (a handler asks for one or two), made at the first; and the last one asked for. */
+  private runStates: Map<Runs, RunState> | undefined
+  private lastRuns: RunState | undefined
+  /** The open elements with runs, innermost last: their depths (stack length) and runs. */
+  private readonly runDepths: Array<number> = []
+  private readonly runsAt: Array<RunState> = []
+  /**
+   * The innermost of them: its depth and its runs (-1 and undefined when
+   * there is none), and its lead's second character (-1 when none), which
+   * every '<' is compared with first: most of what doesn't start a run is
+   * told by that one comparison.
+   */
+  private runDepth = -1
+  private runState: RunState | undefined
+  private runSecond = -1
   private phase: Phase = "Prolog"
   /** Characters fed before the current piece. */
   private consumed = 0
@@ -294,6 +372,49 @@ export class XmlTokenizer implements XmlElement {
 
   omitText(): void {
     this.request = "omit"
+  }
+
+  skipRuns(runs: Runs): void {
+    this.requestRuns = runs
+  }
+
+  /**
+   * The end of the run that starts at `chunk[lt]` (a `<`), or `lt` when
+   * there is none there (an empty match is a miss). The pattern is tried
+   * on a window of the piece: one try examines at most `RUN_WINDOW`
+   * characters (and backtracks over them a bounded number of times), and
+   * the characters it leaves unmatched are read by the usual scan next, so
+   * the tries add a constant factor to the work. Called when the '<' is
+   * followed by the lead's second character; checked here: the depth,
+   * `from`, the back-off, then the pattern.
+   */
+  private runEnd(chunk: string, lt: number): number {
+    const state = this.runState!
+    if (this.stack.length !== this.runDepth || this.consumed + lt < state.from) return lt
+    if (state.skip > 0) {
+      state.skip--
+      return lt
+    }
+    // (the rest of the lead isn't compared: the pattern starts with it, so
+    // a try on other content is a miss)
+    const pattern = state.runs.pattern
+    pattern.lastIndex = 0
+    let matched: boolean
+    try {
+      matched = pattern.test(chunk.slice(lt, lt + RUN_WINDOW))
+    } catch {
+      // an engine's own limit on one match (V8 and SpiderMonkey reach theirs
+      // only past millions of characters, far beyond a window) is a miss:
+      // the usual scan reads the content
+      matched = false
+    }
+    if (matched && pattern.lastIndex > 0) {
+      state.wait = 0
+      return lt + pattern.lastIndex
+    }
+    state.wait = Math.min(RUN_BACKOFF, 2 * state.wait + 1)
+    state.skip = state.wait
+    return lt
   }
 
   /** Hands the piece's work to the meter. */
@@ -337,9 +458,18 @@ export class XmlTokenizer implements XmlElement {
         } else {
           error = this.flushText()
           if (error !== undefined) break
-          this.markupStart = this.consumed + lt
           // NaN when the piece ends after '<'
           const first = chunk.charCodeAt(lt + 1)
+          if (first === this.runSecond) {
+            // perhaps a run of content the handler has no use for
+            const end = this.runEnd(chunk, lt)
+            if (end > lt) {
+              this.work += end - lt
+              i = end
+              continue
+            }
+          }
+          this.markupStart = this.consumed + lt
           if (lt + 1 < n && first !== 0x21 && first !== 0x3F) {
             const next = this.scanTag(this.beginTag(first !== 0x2F), chunk, lt + 1)
             if (typeof next !== "number") {
@@ -699,6 +829,7 @@ export class XmlTokenizer implements XmlElement {
       const request = this.request
       this.request = "none"
       if (error !== undefined) return error
+      if (this.requestRuns !== undefined) this.openRuns(request === "none")
       if (request === "skip") this.skipAt = this.stack.length
       else if (request === "collect" && this.collectAt === 0 && this.omitAt === 0) {
         this.collectAt = this.stack.length
@@ -706,6 +837,41 @@ export class XmlTokenizer implements XmlElement {
       } else if (request === "omit" && this.omitAt === 0) this.omitAt = this.stack.length
     }
     return selfClosing ? this.closeElement(qname) : undefined
+  }
+
+  /**
+   * Takes the runs `open` asked for, for the element just opened: they are
+   * passed over only where the handler would see their events (`open`
+   * asked nothing else, no text is collected) and the depth limit leaves
+   * them room. (Apart from `startTag`, so that it stays small enough for
+   * the engine to inline its helpers.)
+   */
+  private openRuns(only: boolean): void {
+    const runs = this.requestRuns!
+    this.requestRuns = undefined
+    if (!only || this.collectAt !== 0 || this.stack.length + runs.depth > this.limits.maxXmlDepth) return
+    let state = this.lastRuns
+    if (state?.runs !== runs) {
+      const states = this.runStates ??= new Map()
+      state = states.get(runs)
+      if (state === undefined) {
+        state = { runs, second: runs.lead.charCodeAt(1), from: runs.from, skip: 0, wait: 0 }
+        states.set(runs, state)
+      }
+      this.lastRuns = state
+    }
+    this.runDepths.push(this.stack.length)
+    this.runsAt.push(state)
+    this.setRuns()
+  }
+
+  /** Makes the innermost open element with runs the one `feed` checks. */
+  private setRuns(): void {
+    const k = this.runsAt.length - 1
+    const state = k < 0 ? undefined : this.runsAt[k]
+    this.runState = state
+    this.runDepth = state === undefined ? -1 : this.runDepths[k]!
+    this.runSecond = state === undefined ? -1 : state.second
   }
 
   /** An end tag: `src[from, to)` is everything between its '<' and '>', starting with '/'. */
@@ -720,6 +886,11 @@ export class XmlTokenizer implements XmlElement {
   private closeElement(qname: string): Status {
     const depth = this.stack.length
     this.stack.pop()
+    if (depth === this.runDepth) {
+      this.runDepths.pop()
+      this.runsAt.pop()
+      this.setRuns()
+    }
     if (this.stack.length === 0) this.phase = "Epilog"
     if (this.skipAt !== 0) {
       if (depth === this.skipAt) this.skipAt = 0

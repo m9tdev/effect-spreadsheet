@@ -5,7 +5,7 @@ import fc from "fast-check"
 import { describe, expect, it } from "vitest"
 import { open } from "../src/internal/zip/archive.ts"
 import { parse, xmlText } from "../src/internal/xml/parse.ts"
-import { isName, tagBound, type XmlHandler, XmlTokenizer } from "../src/internal/xml/tokenizer.ts"
+import { isName, RUN_WINDOW, type Runs, tagBound, type XmlHandler, XmlTokenizer } from "../src/internal/xml/tokenizer.ts"
 import { isSpreadsheetError, MalformedFile, type SpreadsheetError } from "../src/SpreadsheetError.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import { counter, metered } from "./helpers/meter.ts"
@@ -490,6 +490,140 @@ describe("xml tokenizer: element text and skipped subtrees", () => {
     expect(quiet.feed(`<a>x<b>y</b>z</a>`) ?? quiet.end()).toBeUndefined()
     // (the inner element joined the outer one)
     expect(texts).toEqual([undefined, "xyz"])
+  })
+})
+
+describe("xml tokenizer: runs passed over", () => {
+  /** `<x/>` elements, or `<x>` with text. */
+  const X: Runs = { lead: "<x", pattern: /(?:<x\/>|<x>[^<&]*<\/x>)+/y, depth: 1, from: 0 }
+
+  /** Tokenizes `pieces`, asking runs of `X` for the elements in `runs` and collecting the text of those in `collect`. */
+  const withRuns = (
+    pieces: ReadonlyArray<string>,
+    runs: ReadonlyArray<string>,
+    collect: ReadonlyArray<string> = [],
+    l: SpreadsheetLimits.Limits = limits,
+    asked: Runs = X
+  ) => {
+    const events: Array<string> = []
+    const handler: XmlHandler = {
+      open: (name, _, element) => {
+        events.push(`<${name}>`)
+        if (runs.includes(name)) element.skipRuns(asked)
+        if (collect.includes(name)) element.collect()
+      },
+      close: (name, text) => void events.push(text === undefined ? `</${name}>` : `</${name}:${text}>`),
+      text: (value) => void events.push(value)
+    }
+    const tokenizer = new XmlTokenizer(handler, l)
+    let error: SpreadsheetError | undefined
+    for (const piece of pieces) {
+      error = tokenizer.feed(piece)
+      if (error !== undefined) break
+    }
+    error ??= tokenizer.end()
+    return { events, error }
+  }
+
+  it("a run directly inside the element gives no events; what is around it comes, however split", () => {
+    const doc = `<r><a>t<x/><x>1</x>u<x/><y><x/></y><x/></a><x/></r>`
+    const whole = withRuns([doc], ["a"])
+    expect(whole).toEqual({
+      events: ["<r>", "<a>", "t", "u", "<y>", "<x>", "</x>", "</y>", "</a>", "<x>", "</x>", "</r>"],
+      error: undefined
+    })
+    // a run cut by the end of a piece is passed over in part, the rest read
+    // as usual: the events of the other elements are the same
+    const others = (events: ReadonlyArray<string>) => events.filter((e) => e !== "<x>" && e !== "</x>" && e !== "1")
+    for (let cut = 0; cut <= doc.length; cut++) {
+      const split = withRuns([doc.slice(0, cut), doc.slice(cut)], ["a"])
+      expect(split.error).toBeUndefined()
+      expect(others(split.events).join("")).toEqual(others(whole.events).join(""))
+    }
+  })
+
+  it("runs end with their element: a later element at the same depth is read as usual", () => {
+    // (with runs open around it, in r)
+    expect(withRuns([`<r><a/><b><x/></b><a><x/></a><b><x/></b></r>`], ["r", "a"]).events).toEqual(
+      ["<r>", "<a>", "</a>", "<b>", "<x>", "</x>", "</b>", "<a>", "</a>", "<b>", "<x>", "</x>", "</b>", "</r>"]
+    )
+  })
+
+  it("inside an element whose text is collected, nothing is passed over", () => {
+    expect(withRuns([`<r>1<a>2<x>3</x>4</a></r>`], ["a"], ["r"]).events).toEqual(
+      ["<r>", "1", "<a>", "2", "<x>", "3", "</x>", "4", "</a>", "</r:1234>"]
+    )
+  })
+
+  it("a pattern the regexp engine gives up on matches nothing: the content is read as usual", () => {
+    class Overflowing extends RegExp {
+      override test(): boolean {
+        throw new RangeError("Maximum call stack size exceeded")
+      }
+    }
+    const tokenizer = (runs: Runs | undefined) => {
+      const events: Array<string> = []
+      const t = new XmlTokenizer({
+        open: (name, _, element) => {
+          events.push(`<${name}>`)
+          if (runs !== undefined && name === "a") element.skipRuns(runs)
+        },
+        close: (name) => void events.push(`</${name}>`)
+      }, limits)
+      return { events, error: t.feed(`<r><a><x/><x>1</x></a></r>`) ?? t.end() }
+    }
+    expect(tokenizer({ ...X, pattern: new Overflowing(X.pattern.source, "y") })).toEqual(tokenizer(undefined))
+  })
+
+  it("a try sees at most RUN_WINDOW characters of the piece, and passes over what it matches in it", () => {
+    const seen: Array<number> = []
+    class Spy extends RegExp {
+      override test(s: string): boolean {
+        seen.push(s.length)
+        return super.test(s)
+      }
+    }
+    const doc = `<r><a>${"<x/>".repeat(3 * RUN_WINDOW)}</a></r>`
+    const { events, error } = withRuns([doc], ["a"], [], limits, { ...X, pattern: new Spy(X.pattern.source, "y") })
+    expect(error).toBeUndefined()
+    expect(events).toEqual(["<r>", "<a>", "</a>", "</r>"])
+    expect(Math.max(...seen)).toBe(RUN_WINDOW)
+    // a window of <x/> is matched whole: 12 tries for 12 windows
+    expect(seen).toHaveLength(12)
+  })
+
+  it("nothing is tried before the runs' start in the document", () => {
+    // the <x/> elements start at 6, 10 and 14
+    expect(withRuns([`<r><a><x/><x/><x/></a></r>`], ["a"], [], limits, { ...X, from: 10 }).events).toEqual(
+      ["<r>", "<a>", "<x>", "</x>", "</a>", "</r>"]
+    )
+  })
+
+  it("after misses, tries are passed up a while, then a match passes over runs again", () => {
+    // 200 misses (<xy/> starts like a run), then 2000 runs of one <x/> each between <y/>s
+    const doc = `<r><a>${"<xy/>".repeat(200)}${"<x/><y/>".repeat(2000)}</a></r>`
+    let tries = 0
+    class Counting extends RegExp {
+      override test(s: string): boolean {
+        tries++
+        return super.test(s)
+      }
+    }
+    const { events, error } = withRuns([doc], ["a"], [], limits, { ...X, pattern: new Counting(X.pattern.source, "y") })
+    expect(error).toBeUndefined()
+    expect(events.filter((e) => e === "<xy>")).toHaveLength(200)
+    // the misses back off (1, 3, 7, ... 63 passed up after each): 8 tries
+    // for the 200 of them, then at most one per <x/>
+    expect(tries).toBeLessThanOrEqual(8 + 2000)
+    // <y/> isn't a miss (it doesn't start like a run): once one try matches, every <x/> is passed over
+    expect(events.filter((e) => e === "<x>").length).toBeLessThanOrEqual(64)
+  })
+
+  it("when maxXmlDepth leaves the runs no room, they are read, and the limit applies", () => {
+    const doc = `<r><a><x/></a></r>`
+    expect(withRuns([doc], ["a"], [], { ...limits, maxXmlDepth: 3 }).events).not.toContain("<x>")
+    const tight = withRuns([doc], ["a"], [], { ...limits, maxXmlDepth: 2 })
+    expect(tight.error).toMatchObject({ _tag: "LimitExceeded", limit: "maxXmlDepth", max: 2, actual: 3 })
   })
 })
 
