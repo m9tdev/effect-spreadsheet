@@ -245,6 +245,24 @@ describe("xml tokenizer fast paths", () => {
     // longer than it takes, and an end tag with a space
     const nine = `<c${Array.from({ length: 9 }, (_, k) => ` k${k}="1"`).join("")}/>`
     expect(fastTags([`<r>${nine}<c b="${"v".repeat(1100)}"/><c></c ></r>`])).toBe(3)
+    // at the bound: a start tag of 1024 characters after its '<' ('>'
+    // included) is taken, one of 1025 is not, whether it ends in '/>' or '>'
+    const selfClosing = (length: number) => `<c a="${"v".repeat(length - 8)}"/>`
+    const open = (length: number) => `<c a="${"v".repeat(length - 7)}"></c>`
+    expect(selfClosing(1024).length).toBe(1025)
+    expect(open(1024).indexOf(">")).toBe(1024)
+    // <r>, the start tag when it is short enough, the end tags of c and r
+    expect(fastTags([`<r>${selfClosing(1024)}</r>`])).toBe(3)
+    expect(fastTags([`<r>${selfClosing(1025)}</r>`])).toBe(2)
+    expect(fastTags([`<r>${open(1024)}</r>`])).toBe(4)
+    expect(fastTags([`<r>${open(1025)}</r>`])).toBe(3)
+    // and a value whose closing quote is the last character the bound
+    // reaches, with the '>' just past it
+    expect(fastTags([`<r><c a="${"v".repeat(1018)}"></c></r>`])).toBe(3)
+    // either way, the events and work are the general scan's
+    for (const length of [1023, 1024, 1025, 1026]) {
+      expect(same([`<r>${selfClosing(length)}${open(length)}</r>`]).error).toBeUndefined()
+    }
   })
 
   it("cached names don't keep the pieces they were read from alive", () => {
