@@ -300,6 +300,34 @@ export class RowBuilder<At> {
     return undefined
   }
 
+  /**
+   * A cell read whole, in `column` (and, if its reference names one, in row
+   * `rowOfRef`, a whole number): begun, placed and added at once, as
+   * `beginCell`, `placeCell` and `addCell` do, if none of them can fail: a
+   * row is open, the cell is in it (or numbers it, below `maxRows` and above
+   * the previous row), its column is below `maxColumns`, and the sheet is
+   * below `maxCellsPerSheet` cells. Else false, with nothing changed: the
+   * caller then reads the cell through those three, which give the error.
+   */
+  addWhole(column: number, rowOfRef: number | undefined, cell: Cell.Cell): boolean {
+    if (!this.open) return false
+    const count = this.count
+    const limits = count.limits
+    if (column >= limits.maxColumns || count.cells >= limits.maxCellsPerSheet) return false
+    const index = this.index
+    if (index === undefined) {
+      // the row's first cell numbers it, as `number` does
+      const numbered = rowOfRef ?? this.previousRow + 1
+      if (numbered >= limits.maxRows || numbered <= this.previousRow || count.rows >= limits.maxRows) return false
+      count.rows++
+      this.previousRow = this.index = numbered
+    } else if (rowOfRef !== undefined && rowOfRef !== index) return false
+    count.cells++
+    this.lastColumn = column
+    this.row.add(cell, limits.maxColumns)
+    return true
+  }
+
   /** The cell begun and placed, decoded: added to the open row. Fails past `maxCellsPerSheet` cells. */
   addCell(cell: Cell.Cell): SpreadsheetError | undefined {
     const counted = this.count.cell()

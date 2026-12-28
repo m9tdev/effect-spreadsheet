@@ -53,8 +53,14 @@ export type Handled = SpreadsheetError | undefined | void
 /** What a rule's `open` returns: as `Handled`, or "skip" to skip the element's subtree. */
 export type Opened = Handled | "skip"
 
-/** What a rule may ask of the tokenizer for an element's text (skipping is a `skip` path, or `open` returning "skip"). */
-export type TextRequest = Pick<XmlElement, "collect" | "omitText">
+/**
+ * What a rule may ask of the tokenizer for an element's text, or its
+ * children (skipping is a `skip` path, or `open` returning "skip"). A rule
+ * that has its element's children read by a reader (`readChildren`) takes
+ * them over from the rules: no rules run for a child the reader reads, so
+ * it must do what they would do.
+ */
+export type TextRequest = Pick<XmlElement, "collect" | "omitText" | "readChildren">
 
 /** What to do with the elements one path matches. */
 export interface XmlRule {
