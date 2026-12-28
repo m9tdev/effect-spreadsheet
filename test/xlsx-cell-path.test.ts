@@ -137,6 +137,15 @@ describe("xlsx cell path", () => {
     expect(whole).toBe(1)
   })
 
+  it("adds no row at maxRows: a cell that would number it is left to the rules, which give the limit", () => {
+    for (const data of [`<row r="3"><c r="A3"><v>1</v></c></row>`, `<row><c r="A3"><v>1</v></c></row>`]) {
+      const { rows, error, whole } = same([sheet(data)], context({ maxRows: 2 }))
+      expect(error).toMatchObject({ _tag: "LimitExceeded", limit: "maxRows" })
+      expect(rows).toEqual([])
+      expect(whole).toBe(0)
+    }
+  })
+
   it("leaves every other cell to the rules, which give the same rows or error", () => {
     const left = [
       // attributes it doesn't take
