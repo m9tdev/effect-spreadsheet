@@ -31,8 +31,30 @@ const [T0, T1, T2, T3] = TABLES as [Uint32Array, Uint32Array, Uint32Array, Uint3
 /** The initial running value. */
 export const CRC32_START = 0xFFFFFFFF
 
-/** Updates a running value with `bytes`. */
-export const crc32Update = (running: number, bytes: Uint8Array): number => {
+/** zlib's CRC-32 API: `crc32(data, crc)` extends the final value `crc` of the data before with `data`. */
+export type ExtendCrc32 = (data: Uint8Array, crc: number) => number
+
+/**
+ * The runtime's own CRC-32, if it has one: Bun's `Bun.hash.crc32`. The
+ * reader computes the CRC-32 of every inflated byte, and Bun's native one
+ * runs at about 17 GB/s there, against 1.3 to 2.7 GB/s for a JavaScript
+ * loop. (Bun's gzip decompressor can't check it instead: it goes on into a
+ * second gzip member where it should fail.)
+ */
+export const nativeCrc32 = (runtime: unknown): ExtendCrc32 | undefined => {
+  const crc32 = (runtime as { readonly Bun?: { readonly hash?: { readonly crc32?: unknown } } } | undefined)?.Bun?.hash?.crc32
+  return typeof crc32 === "function" ? crc32 as ExtendCrc32 : undefined
+}
+
+/**
+ * `crc32Update` by `extend`: the running value is the final value's
+ * complement, so it is turned into a final value and back.
+ */
+export const crc32UpdateBy = (extend: ExtendCrc32) => (running: number, bytes: Uint8Array): number =>
+  (extend(bytes, (running ^ 0xFFFFFFFF) >>> 0) ^ 0xFFFFFFFF) >>> 0
+
+/** Updates a running value with `bytes`, in JavaScript. */
+export const crc32UpdateJs = (running: number, bytes: Uint8Array): number => {
   let c = running
   const n = bytes.length
   let i = 0
@@ -45,6 +67,13 @@ export const crc32Update = (running: number, bytes: Uint8Array): number => {
   for (; i < n; i++) c = T0[(c ^ bytes[i]!) & 0xFF]! ^ (c >>> 8)
   return c >>> 0
 }
+
+const NATIVE = nativeCrc32(globalThis)
+
+/** Updates a running value with `bytes`: natively where the runtime can, else in JavaScript. */
+export const crc32Update: (running: number, bytes: Uint8Array) => number = NATIVE === undefined
+  ? crc32UpdateJs
+  : crc32UpdateBy(NATIVE)
 
 /** The final CRC from a running value. */
 export const crc32Final = (running: number): number => (running ^ 0xFFFFFFFF) >>> 0

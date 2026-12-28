@@ -7,7 +7,11 @@ Read PLAN.md first. This is the project's rulebook.
 - TypeScript strict (incl. `exactOptionalPropertyTypes`), ESM, Node ≥24 for
   dev. The library has to run in Node, in workers, and in browsers: no
   `node:` imports and no native deps under `src/`. Use web-standard APIs
-  (`TextDecoder`, `DecompressionStream`, `Uint8Array`/`DataView`).
+  (`TextDecoder`, `DecompressionStream`, `Uint8Array`/`DataView`). One
+  exception: in Bun, the CRC-32 of zip entries is computed by Bun's own
+  `Bun.hash.crc32` (`src/internal/zip/crc32.ts`), because Bun's gzip
+  decompressor can't check it; every other runtime runs the JavaScript
+  code, with the same results.
 - `effect` and every `@effect/*` package used at runtime are
   `peerDependencies` (`^` plus the pinned version, e.g. `^4.1.2`), and also
   `devDependencies` pinned to the version we test against (`4.1.2`). Never in
