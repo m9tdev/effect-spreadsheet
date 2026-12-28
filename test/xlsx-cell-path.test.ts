@@ -128,6 +128,15 @@ describe("xlsx cell path", () => {
     ])
   })
 
+  it("gives the rules' error for a row without a number whose first cell names the previous row", () => {
+    // the second <row> has no r: its first cell numbers it, and B1 names row 1 again
+    const xml = sheet(`<row r="1"><c r="A1"><v>1</v></c></row><row><c r="B1"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row>`)
+    const { error, whole } = same([xml])
+    expect(error).toMatchObject({ _tag: "MalformedFile", reason: "row 1 after row 1" })
+    // A1 is read whole; B1 is left to the rules, which give the error
+    expect(whole).toBe(1)
+  })
+
   it("leaves every other cell to the rules, which give the same rows or error", () => {
     const left = [
       // attributes it doesn't take
