@@ -19,7 +19,7 @@ import { absurd, Effect, Result } from "effect"
 import { Encrypted, LimitExceeded, MalformedFile, type SpreadsheetError, UnsupportedFormat } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
 import type { DefinedName } from "../../Workbook.ts"
-import { readRichString, RecordCursor } from "../biff/cursor.ts"
+import { type CharsRun, compressed, readRichString, RecordCursor, utf16 } from "../biff/cursor.ts"
 import { type BiffRecord, BOF_BIFF5_8, CONTINUE, EOF, RecordReader, readBof } from "../biff/records.ts"
 import { FixedReader } from "../binary/layout.ts"
 import { type Meter, WorkMeter } from "../meter.ts"
@@ -104,9 +104,69 @@ export interface Globals {
   readonly sheets: ReadonlyArray<SheetEntry>
   /** Number formats by XF index (a cell's `ixfe`). */
   readonly styles: CellStyles
-  readonly strings: ReadonlyArray<string>
+  /**
+   * The shared-string table (the last SST), checked but not decoded: its
+   * strings are decoded with the first rows that need them (`decodeSst`).
+   * None in BIFF5, or without an SST.
+   */
+  readonly sst: SstPlace | undefined
   /** The defined names (`scope` only when the name is local to a sheet). */
   readonly definedNames: ReadonlyArray<DefinedName>
+}
+
+/** `StringSpans.info`: the character count (u16), then these flags. */
+const SPAN_WIDE = 0x10000
+const SPAN_DIRECT = 0x20000
+
+/**
+ * Where the strings with characters the globals walk checked are, for
+ * their decode: one entry each (at most maxSharedStrings), with its index
+ * among all the SST's strings; the empty ones between them have no entry,
+ * their text is "". A string whose characters are one run of bytes in one
+ * segment has that run's offset in the stream, its count and width; one
+ * over a CONTINUE has the offset of its header in the SST's data (as
+ * `RecordCursor.consumed` counts it), to be read again from there.
+ */
+export class StringSpans {
+  /** Each entry's string (its index in the SST), place and `SPAN_` info. */
+  index = new Uint32Array(64)
+  pos = new Uint32Array(64)
+  info = new Uint32Array(64)
+  length = 0
+
+  push(index: number, pos: number, info: number): void {
+    if (this.length === this.pos.length) {
+      this.index = grown(this.index)
+      this.pos = grown(this.pos)
+      this.info = grown(this.info)
+    }
+    this.index[this.length] = index
+    this.pos[this.length] = pos
+    this.info[this.length++] = info
+  }
+}
+
+/** `array` copied into one twice its size. */
+const grown = (array: Uint32Array<ArrayBuffer>): Uint32Array<ArrayBuffer> => {
+  const out = new Uint32Array(array.length * 2)
+  out.set(array)
+  return out
+}
+
+/**
+ * Where an SST and its CONTINUEs are (a cursor over them reads the same
+ * bytes again), and the strings the globals walk checked (`spans`): as
+ * many as it declares (within maxSharedStrings), or fewer when its data
+ * ends first. Those are the strings a cell can refer to.
+ */
+export interface SstPlace {
+  readonly record: { readonly offset: number; readonly data: Uint8Array }
+  /** Where the SST's CONTINUEs end (the cursor's `end`). */
+  readonly end: number
+  readonly count: number
+  readonly spans: StringSpans
+  /** The strings, when the open decoded them (a small SST, see `SMALL_SST`): then `spans` is empty. */
+  readonly decoded: ReadonlyArray<string> | undefined
 }
 
 /** A string longer than maxStringLength: `actual` is its character count. */
@@ -261,6 +321,14 @@ export const BATCH_BYTES = 16 * BATCH_CELLS
 /** What a record, CONTINUE, string or defined name costs besides its bytes: `BATCH_RECORDS` of them fill a turn. */
 const UNIT = BATCH_BYTES / BATCH_RECORDS
 
+/**
+ * An SST whose decode costs at most this (as `richStrings` counts it: each
+ * string a step plus its bytes; one turn's budget) is decoded at open, as
+ * it is checked: deferring it would save less than one turn, and cost the
+ * deferral's own set-up on every read of a small workbook.
+ */
+export const SMALL_SST = BATCH_BYTES
+
 /** A record the walk reads with its CONTINUEs. */
 type ContinuedKind = "Sst" | "Supbook" | "ExternSheet" | "Name"
 
@@ -280,6 +348,8 @@ class GlobalsWalk {
   readonly turn: Turn
   /** Takes the work of classifying number formats. */
   readonly meter: Meter
+  /** An SST costing at most this is decoded at open (`SMALL_SST`). */
+  readonly smallSst: number
   biff8 = true
   text: Text
   date1904 = false
@@ -289,7 +359,7 @@ class GlobalsWalk {
   /** Custom number formats by id, classified as their FORMAT is read. */
   readonly custom = new Map<number, NumberFormat>()
   readonly xfFormats: Array<number> = []
-  strings: Array<string> = []
+  sst: SstPlace | undefined
   readonly names: Array<{ name: string; hidden: boolean; scope: number | undefined; rgce: Uint8Array }> = []
   readonly books: Array<Book> = []
   externalBooks = 0
@@ -297,7 +367,8 @@ class GlobalsWalk {
   /** Pointed at each record whose fixed fields are read. */
   private readonly fields = new FixedReader()
 
-  constructor(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter) {
+  constructor(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter, smallSst: number) {
+    this.smallSst = smallSst
     this.stream = stream
     this.reader = new RecordReader(stream, "workbook globals")
     this.limits = limits
@@ -376,7 +447,7 @@ class GlobalsWalk {
           failed = this.name(segments)
           break
         case "Sst":
-          failed = yield* this.sst(record, segments)
+          failed = yield* this.readSst(record, segments)
           break
         case "Supbook":
           failed = yield* this.supbook(record, segments)
@@ -535,8 +606,13 @@ class GlobalsWalk {
     return undefined
   }
 
-  /** An SST (with its CONTINUEs): its strings, as many as declared and present. */
-  private *sst(record: BiffRecord, segments: RecordCursor): Steps<SpreadsheetError | undefined> {
+  /**
+   * An SST (with its CONTINUEs): its strings, as many as declared and
+   * present, checked (lengths, limits, where the data ends) and passed over
+   * without decoding them; `decodeSst` decodes them later. Every error an
+   * SST can give comes from here, at open.
+   */
+  private *readSst(record: BiffRecord, segments: RecordCursor): Steps<SpreadsheetError | undefined> {
     const { limits } = this
     if (!segments.has(SST_HEADER)) return malformed("truncated SST", record.offset)
     segments.u32() // total count
@@ -544,8 +620,14 @@ class GlobalsWalk {
     if (unique > limits.maxSharedStrings) {
       return new LimitExceeded({ limit: "maxSharedStrings", max: limits.maxSharedStrings, actual: unique })
     }
-    this.strings = []
-    return yield* this.readStrings(segments, unique, this.strings)
+    const spans = new StringSpans()
+    const end = this.reader.offset
+    // a small one is decoded now, with the same steps and checks
+    const decoded = unique * UNIT + end - record.offset <= this.smallSst ? new Array<string>() : undefined
+    const count = yield* richStrings(segments, unique, limits, this.turn, decoded ?? spans)
+    if (typeof count !== "number") return count
+    this.sst = { record, end, count, spans, decoded }
+    return undefined
   }
 
   /**
@@ -567,30 +649,55 @@ class GlobalsWalk {
     if (path._tag === "TooLong") return tooLong(limits, path.count)
     const sheets: Array<string> = []
     // without a path, no sheet names follow
-    const failed = yield* this.readStrings(segments, path._tag === "Truncated" ? 0 : ctab, sheets)
-    if (failed !== undefined) return failed
+    const read = yield* richStrings(segments, path._tag === "Truncated" ? 0 : ctab, limits, this.turn, sheets)
+    if (typeof read !== "number") return read
     this.externalBooks++
     this.books.push({ kind: "external", link: this.externalBooks, sheets })
     return undefined
   }
 
-  /**
-   * Reads up to `count` strings into `list`, one step each: fewer when the
-   * data ends first (those read are kept).
-   */
-  private *readStrings(segments: RecordCursor, count: number, list: Array<string>): Steps<LimitExceeded | undefined> {
-    const { limits, turn } = this
-    // progress: list grows by one per iteration, up to count, or the loop ends
-    while (list.length < count) {
-      const at = segments.consumed()
-      const read = readRichString(segments, limits.maxStringLength)
-      if (read._tag === "TooLong") return tooLong(limits, read.count)
-      if (read._tag === "Truncated") return undefined
-      list.push(read.value)
-      if (turn.spend(UNIT + segments.consumed() - at)) yield
+}
+
+/**
+ * Reads up to `count` XLUnicodeRichExtendedStrings (an SST's, a SUPBOOK's
+ * sheet names), one step each: fewer when the data ends first. Into a
+ * list, each string is decoded; into `StringSpans`, the strings are checked
+ * and passed over (`readRichString` with `decode` false), an empty one
+ * kept as its text and where each other one is noted. How many were read, or the first one over maxStringLength.
+ *
+ * Both ways take the same steps over the same bytes: `decode` only says
+ * whether the characters are turned into text, never where a read ends or
+ * whether it fails. So decoding strings that were checked here before
+ * (`decodeSst`) reads them all, and fails nowhere.
+ */
+function* richStrings(
+  segments: RecordCursor,
+  count: number,
+  limits: Limits,
+  turn: Turn,
+  into: Array<string> | StringSpans
+): Steps<number | LimitExceeded> {
+  const spans = into instanceof StringSpans ? into : undefined
+  const decode = spans === undefined
+  /** Where the characters of the string just checked are (strings into spans only). */
+  const run: CharsRun = { at: -1, count: 0, wide: false }
+  let read = 0
+  // progress: read grows by one per iteration, up to count, or the loop ends
+  while (read < count) {
+    const at = segments.consumed()
+    const string = readRichString(segments, limits.maxStringLength, decode, decode ? undefined : run)
+    if (string._tag === "TooLong") return tooLong(limits, string.count)
+    if (string._tag === "Truncated") break
+    if (spans === undefined) (into as Array<string>).push(string.value)
+    else if (run.count > 0) {
+      // an empty one's text is "", whatever its segments: nothing to note
+      if (run.at >= 0) spans.push(read, run.at, run.count | (run.wide ? SPAN_WIDE : 0) | SPAN_DIRECT)
+      else spans.push(read, at, 0)
     }
-    return undefined
+    read++
+    if (turn.spend(UNIT + segments.consumed() - at)) yield
   }
+  return read
 }
 
 /**
@@ -598,8 +705,8 @@ class GlobalsWalk {
  * substreams (sheet names made unique, `uniqueSheetNames`), the cell
  * styles and the defined names, one step each.
  */
-function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter): Walk<Globals, SpreadsheetError> {
-  const walk = new GlobalsWalk(stream, limits, turn, meter)
+function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Meter, smallSst: number): Walk<Globals, SpreadsheetError> {
+  const walk = new GlobalsWalk(stream, limits, turn, meter, smallSst)
   const started = walk.start()
   if (started !== undefined) return Result.fail(started)
   const failed = yield* walk.records()
@@ -626,7 +733,7 @@ function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Met
     date1904: walk.date1904,
     sheets: ended,
     styles,
-    strings: walk.strings,
+    sst: walk.sst,
     definedNames: toDefinedNames(definedNames, sheets.length)
   })
 }
@@ -637,5 +744,94 @@ function* globalsWalk(stream: Uint8Array, limits: Limits, turn: Turn, meter: Met
  * between them (`drive`). Each turn counts one batch on the work meter, and
  * the number formats classified count there too.
  */
-export const readGlobals = (stream: Uint8Array, limits: Limits): Effect.Effect<Globals, SpreadsheetError> =>
-  Effect.flatMap(WorkMeter, (meter) => drive((turn) => globalsWalk(stream, limits, turn, meter), BATCH_BYTES, "batches"))
+export const readGlobals = (stream: Uint8Array, limits: Limits, smallSst = SMALL_SST): Effect.Effect<Globals, SpreadsheetError> =>
+  Effect.flatMap(WorkMeter, (meter) => drive((turn) => globalsWalk(stream, limits, turn, meter, smallSst), BATCH_BYTES, "batches"))
+
+/**
+ * The strings of an SST the globals walk checked (`SstPlace`), decoded in
+ * turns of at most `BATCH_BYTES` of cost with a yield to the event loop
+ * between them (`drive`), each counting one batch on the work meter. It
+ * decodes them from where the check at open noted them (`decodeInto`),
+ * bytes that check read whole, so it can't fail: all `place.count`
+ * strings decode.
+ */
+export const decodeSst = (stream: Uint8Array, place: SstPlace, limits: Limits): Effect.Effect<ReadonlyArray<string>> =>
+  place.decoded !== undefined ? Effect.succeed(place.decoded) : drive((turn) => decodeWalk(stream, place, limits, turn), BATCH_BYTES, "batches")
+
+function* decodeWalk(stream: Uint8Array, place: SstPlace, limits: Limits, turn: Turn): Walk<ReadonlyArray<string>, never> {
+  const strings: Array<string> = []
+  yield* decodeInto(stream, place, limits, turn, strings)
+  return Result.succeed(strings)
+}
+
+/**
+ * Decodes the strings the globals walk checked into `strings`, in order,
+ * from where it noted them (`StringSpans`): the empty ones between and
+ * after the noted ones are "". A string whose characters are one run of
+ * bytes is that run decoded, as `RecordCursor.chars` decodes a run in one
+ * segment; one over a CONTINUE is read again from its header by
+ * `readRichString`, as the check read it. Each costs on the turn what it
+ * cost the check, about; empty strings `EMPTY_PER_STEP` to a step.
+ */
+function* decodeInto(stream: Uint8Array, place: SstPlace, limits: Limits, turn: Turn, strings: Array<string>): Steps<void> {
+  const { spans } = place
+  /** Reads the strings over a CONTINUE, moving forward to each one's header. */
+  const segments = new RecordCursor(stream, place.record, place.end)
+  // progress: k up to spans.length (at most maxSharedStrings); the cursor only moves forward
+  for (let k = 0; k < spans.length; k++) {
+    // the empty strings before this one, if any (most strings have none)
+    const index = spans.index[k]!
+    if (strings.length < index) yield* emptyUpTo(strings, index, turn)
+    const pos = spans.pos[k]!
+    const info = spans.info[k]!
+    let cost: number
+    if ((info & SPAN_DIRECT) !== 0) {
+      const wide = (info & SPAN_WIDE) !== 0
+      const run = stream.subarray(pos, pos + (info & 0xFFFF) * (wide ? 2 : 1))
+      strings.push(wide ? utf16.decode(run) : compressed(run))
+      cost = run.length
+    } else {
+      segments.skip(pos - segments.consumed())
+      const read = readRichString(segments, limits.maxStringLength)
+      // always Ok: the check read these bytes the same way
+      strings.push(read._tag === "Ok" ? read.value : "")
+      cost = segments.consumed() - pos
+    }
+    if (turn.spend(UNIT + cost)) yield
+  }
+  if (strings.length < place.count) yield* emptyUpTo(strings, place.count, turn)
+}
+
+/** Empty strings a step of the decode holds: each is one store of "". */
+const EMPTY_PER_STEP = 64
+
+/** Adds empty strings to `strings` up to `length` of them, `EMPTY_PER_STEP` a step. */
+function* emptyUpTo(strings: Array<string>, length: number, turn: Turn): Steps<void> {
+  // progress: strings grows by at least one per pass, up to length
+  while (strings.length < length) {
+    const end = Math.min(length, strings.length + EMPTY_PER_STEP)
+    // progress: strings grows by one per iteration, up to end
+    while (strings.length < end) strings.push("")
+    if (turn.spend(UNIT)) yield
+  }
+}
+
+const NO_STRINGS: ReadonlyArray<string> = []
+
+/**
+ * The shared strings of a workbook: an effect that makes the effect giving
+ * them, once per workbook. A small SST was decoded at open. A larger one
+ * is decoded when first run (by `decodeSst`, in turns) and then kept,
+ * through `Effect.cached`: concurrent first reads share one decode, and an
+ * interrupted decode is not kept and starts again next time (each run
+ * fills a list of its own).
+ */
+export const sharedStrings = (
+  stream: Uint8Array,
+  place: SstPlace | undefined,
+  limits: Limits
+): Effect.Effect<Effect.Effect<ReadonlyArray<string>>> => {
+  if (place === undefined) return Effect.succeed(Effect.succeed(NO_STRINGS))
+  if (place.decoded !== undefined) return Effect.succeed(Effect.succeed(place.decoded))
+  return Effect.cached(decodeSst(stream, place, limits))
+}

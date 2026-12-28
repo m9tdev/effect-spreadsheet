@@ -19,7 +19,7 @@ import { Context } from "effect"
  * What the work is counted in:
  * - `bytes`: bytes inflated (or copied, for stored entries) out of a zip;
  * - `sectors`: compound-file sectors and mini sectors walked;
- * - `batches`: batches of the XLS globals walk;
+ * - `batches`: batches of the XLS globals walk and of its shared-string decode;
  * - `steps`: steps of the XLS sheet readers' loops (records, cells, rows,
  *   queue and sort steps);
  * - `records`: BIFF12 records read;
