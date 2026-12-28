@@ -165,6 +165,21 @@ describe("boundedRows", () => {
     expect(turns).toBe(Math.ceil(rows.length / CHUNK_CELLS) - 1)
   })
 
+  it("hands bigger pieces once the consumer spends fewer operations per row", async () => {
+    // 10 000 rows at a cost of about 13 operations each, then 10 000 at about 9: pieces grow by the measure,
+    // so the second half takes fewer yields than the first
+    const rows = Array.from({ length: 20_000 }, (_, k) => row(k, k % 2))
+    const marks: Array<number> = []
+    const perRow = (r: Row) => {
+      if (r.index === 0 || r.index === 10_000 || r.index === 19_999) marks.push(yieldsTaken())
+      const work = r.index < 10_000 ? Effect.andThen(Effect.andThen(Effect.void, Effect.void), Effect.void) : Effect.void
+      return Effect.as(work, r)
+    }
+    await Effect.runPromise(Stream.runDrain(Stream.mapEffect(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), perRow)))
+    const [first, second] = [marks[1]! - marks[0]!, marks[2]! - marks[1]!]
+    expect(second).toBeLessThan(0.85 * first)
+  })
+
   it("leaves the pieces as big as the bound under a budget too small to share", async () => {
     // a consumer of several operations per row, under a budget of 64 operations (the fiber yields every few rows)
     const rows = Array.from({ length: 5_000 }, (_, k) => row(k, 1))
