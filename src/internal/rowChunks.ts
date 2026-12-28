@@ -143,13 +143,15 @@ export const boundedRows = <E, R>(
       /** Whether the next piece cut is a probe. */
       let probe = true
       /**
-       * A measure far below the estimate, on a piece of `lowWidth` cells per
-       * row, that the next probe confirms or not (0: none). Each piece has a
-       * few operations of its own, so a probe reads more per cell than a
-       * whole piece.
+       * A measure far below an estimate that a probe made, on a piece of
+       * `lowWidth` cells per row, that the next probe confirms or not (0:
+       * none). Each piece has a few operations of its own, so a probe reads
+       * more per cell than a whole piece.
        */
       let low = 0
       let lowWidth = 1
+      /** Whether `perCell` was last set by a probe. */
+      let probed = false
       /** Notes what the consumer spent on the last piece; first thing in a pull. */
       const measure = (fiber: Fiber.Fiber<unknown, unknown>, budget: number) => {
         if (handedAt < 0) return
@@ -165,20 +167,24 @@ export const boundedRows = <E, R>(
           return
         }
         const measured = (now - from) / handedCells
-        // a probe after a low measure: a yield of the fiber's own hidden in that piece would mean that it cost
-        // at least the whole budget, more than 4/3 of the estimate it was cut to, and the probe would read
-        // about that much too; a probe that reads less confirms the low measure
+        // a probe after a low measure of the first piece cut to a probe's estimate: a yield of the fiber's own
+        // hidden in that piece would mean that it cost at least the whole budget, more than 4/3 of the estimate,
+        // and unless that piece held a one-off costly row, the probe would read about that much too. A probe
+        // that reads less confirms the low measure. After an estimate of whole pieces, a low measure is only
+        // ever replaced by the probe's reading (such as after one costly row).
         if (handedProbe && low > 0 && measured < 1.25 * perCell) {
           perCell = low
           width = lowWidth
+          probed = false
         } else if (handedProbe || perCell === 0 || measured >= 0.6 * perCell) {
           perCell = measured
           width = handedCells / handedRows
+          probed = handedProbe
         } // far below the estimate: either the consumer got cheaper, or a yield of the fiber's own hid part of
         // its count; a probe tells, where twice the estimate would cut pieces
         else if (2 * perCell * grownCells > budget * FILL - PULL_OPS) {
           probe = true
-          low = measured
+          low = probed ? measured : 0
           lowWidth = handedCells / handedRows
           return
         }

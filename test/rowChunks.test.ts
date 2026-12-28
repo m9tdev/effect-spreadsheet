@@ -210,6 +210,43 @@ describe("boundedRows", () => {
     expect(seen[3_999]![1] - seen[0]![1]).toBeLessThan((4_000 * 16) / CHUNK_CELLS / 2)
   })
 
+  it("counts each row of a later upstream chunk as wide as the rows the consumer was measured on", async () => {
+    // a draining consumer measured on rows of 32 cells, then an upstream chunk of empty rows: its first piece
+    // holds as many rows as MAX_CELLS cells of 32-cell rows, then the measure on the empty rows lets it grow
+    const wide = Array.from({ length: 2_000 }, (_, k) => row(k, 32))
+    const empty = Array.from({ length: 5_000 }, (_, k) => row(2_000 + k, 0))
+    const { chunks } = await chunksOf(boundedRows(Stream.fromArrays(wide, empty), CHUNK_CELLS, true))
+    expect(chunks.flat()).toEqual([...wide, ...empty])
+    const after = chunks.filter((chunk) => chunk[0]!.index >= 2_000).map((chunk) => chunk.length)
+    expect(after).toEqual([MAX_CELLS / 32, 5_000 - MAX_CELLS / 32])
+  })
+
+  it("keeps the pieces within 75% of the budget once the measure catches up with a consumer that got costlier", async () => {
+    // 3 operations per row of 4 cells, then 4: not enough for the fiber to pass its budget on the piece of the
+    // change, so only the measure of whole pieces can shrink the pieces
+    const rows = Array.from({ length: 30_000 }, (_, k) => row(k, 4))
+    const perRow = (r: Row) => r.index < 10_000 ? Effect.void : Effect.andThen(Effect.void, Effect.void)
+    const { rows: out, resets, seen } = await ownYields(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), perRow)
+    expect(out).toEqual(rows)
+    expect(resets).toBe(0)
+    // the fiber's count between two library yields, from a few pieces after the change on
+    const counts = seen.slice(12_000).map(([ops]) => ops)
+    expect(Math.max(...counts)).toBeLessThan(0.75 * 2048)
+  })
+
+  it("after one costly row made the fiber yield on its own, measures the consumer again", async () => {
+    // an Effect per cell on rows of 8 cells, and one row that runs about 3 000 operations: the fiber yields on
+    // its own there once, and the probe after it reads the consumer's cost again
+    const rows = Array.from({ length: 6_000 }, (_, k) => row(k, 8))
+    const perRow = (r: Row) =>
+      r.index === 3_000
+        ? Effect.forEach(Array.from({ length: 1_000 }), () => Effect.void, { discard: true })
+        : Effect.forEach(r.cells, () => Effect.void, { discard: true })
+    const { rows: out, resets } = await ownYields(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), perRow)
+    expect(out).toEqual(rows)
+    expect(resets).toBe(1)
+  })
+
   it("takes a probe that reads far more than a piece before as a sign of the fiber's own yield, not of a cheaper consumer", async () => {
     // a consumer cheap on the first rows (about 3 operations per row of 16 cells), then 6 times as costly: the
     // piece that holds the change passes the budget, and its count, started over, reads low
