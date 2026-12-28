@@ -349,6 +349,10 @@ export class XmlTokenizer implements XmlElement {
   private fastTags = 0
   /** The positions of the attributes of the tag the fast path reads: name start and end, value start and end, and 1 if the value needs decoding. */
   private readonly spans = new Int32Array(5 * FAST_ATTRIBUTES)
+  /** The attribute names of a start tag in a skipped subtree that the fast path reads, for its duplicate check. */
+  private readonly skippedNames: Array<string> = []
+  /** Whether text in a skipped subtree is checked in place (off with the fast paths). */
+  private readonly fastText: boolean
 
   private text: Array<string> = []
   private textLength = 0
@@ -379,7 +383,7 @@ export class XmlTokenizer implements XmlElement {
 
   /**
    * `fastPaths` is for tests, which compare the fast paths with the general
-   * scan: off, every tag takes the general scan.
+   * scan: off, every tag and every text run takes the general scan.
    */
   constructor(handler: XmlHandler, limits: XmlLimits, part?: string, meter: Meter = noMeter, fastPaths = true) {
     this.handler = handler
@@ -387,6 +391,7 @@ export class XmlTokenizer implements XmlElement {
     this.tagMax = tagBound(limits.maxStringLength)
     this.fastTag = fastPaths ? Math.max(0, Math.min(FAST_TAG, limits.maxStringLength)) : 0
     this.fastAttributes = Math.max(0, Math.min(FAST_ATTRIBUTES, limits.maxXmlAttributes))
+    this.fastText = fastPaths
     this.part = part
     this.meter = meter
   }
@@ -442,7 +447,10 @@ export class XmlTokenizer implements XmlElement {
         this.work += end - i + 1
         if (end > i) {
           if (this.textLength === 0) this.textStart = this.consumed + i
-          error = this.addText(chunk.slice(i, end))
+          // a whole run (it began and ends in this piece) in a skipped subtree is checked in place
+          error = lt >= 0 && this.skipAt !== 0 && this.textLength === 0 && this.fastText
+            ? this.skippedText(chunk, i, end)
+            : this.addText(chunk.slice(i, end))
           if (error !== undefined) break
         }
         if (lt < 0) {
@@ -531,6 +539,25 @@ export class XmlTokenizer implements XmlElement {
     const value = this.decode(normalizeLineEnds(raw), this.textStart)
     if (typeof value !== "string") return value
     return this.deliverText(value)
+  }
+
+  /**
+   * A whole text run `chunk[from, to)` in a skipped subtree, that no one
+   * reads: the checks and the work of `addText` and then `flushText`, in
+   * their order, without collecting or decoding it unless it has a
+   * reference (whose error is then the same).
+   */
+  private skippedText(chunk: string, from: number, to: number): Status {
+    const length = to - from
+    if (length > this.limits.maxStringLength) {
+      return new LimitExceeded({ limit: "maxStringLength", max: this.limits.maxStringLength, actual: length })
+    }
+    this.work += length
+    // (a slice shares the piece's characters; indexOf searches only it)
+    const raw = chunk.slice(from, to)
+    if (raw.indexOf("&") < 0) return undefined
+    const value = this.decode(normalizeLineEnds(raw), this.textStart)
+    return typeof value === "string" ? undefined : value
   }
 
   /** Text inside the root element: collected and handed to the handler, unless it is in a skipped subtree. */
@@ -906,7 +933,24 @@ export class XmlTokenizer implements XmlElement {
     const element = this.elementName(chunk, i, nameEnd)
     if (element === undefined) return -1
     let attributes: XmlAttributes = NO_ATTRIBUTES
-    if (count > 0) {
+    if (count > 0 && this.skipAt !== 0) {
+      // in a skipped subtree no one reads the attributes: their names and
+      // values are checked as below, in the same order, but no list is made
+      const names = this.skippedNames
+      // progress: k increases up to count (at most fastAttributes)
+      for (let k = 0; k < count; k++) {
+        const at = 5 * k
+        const name = this.attributeName(chunk, spans[at]!, spans[at + 1]!)
+        if (name === undefined) return -1
+        // progress: j increases up to k
+        for (let j = 0; j < k; j++) if (names[j] === name) return -1
+        names[k] = name
+        if (spans[at + 4] !== 0) {
+          const value = this.decode(normalizeAttribute(chunk.slice(spans[at + 2]!, spans[at + 3]!)), this.markupStart)
+          if (typeof value !== "string") return -1
+        }
+      }
+    } else if (count > 0) {
       const list: Array<readonly [string, string]> = []
       // progress: k increases up to count (at most fastAttributes)
       for (let k = 0; k < count; k++) {
