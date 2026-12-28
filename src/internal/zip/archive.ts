@@ -24,6 +24,8 @@
  *   change while it is open), while sizes and limits are still checked on
  *   every read. A read that fails, or is stopped early, checks nothing for
  *   later reads. Decompression only runs as far as the stream is read.
+ *   Where the inflate implementation has a checking inflater, it checks
+ *   the CRC-32 of deflated entries instead (see `readData`).
  * - A read emits one slice of at most `SLICE_BYTES` per pull, after a
  *   yield to the event loop, whatever size the decompressor's output
  *   comes in: the readers of an entry's bytes do no slicing or yielding of
@@ -46,7 +48,18 @@ import { yieldNow } from "../yield.ts"
 import { WorkMeter } from "../meter.ts"
 import { CRC32_START, crc32Final, crc32Update } from "./crc32.ts"
 import { type Directory, normalizeName, readDirectory, type ZipEntry } from "./directory.ts"
-import { type InflateRaw, inflateRawWeb } from "./inflate.ts"
+import { defaultInflate, type Inflate, type Inflater, Unchecked } from "./inflate.ts"
+
+/**
+ * Deflated entries declared smaller than this are inflated the plain way
+ * even when their CRC-32 is to be checked: for them the CRC-32 computed
+ * here costs less than the checking stream, which made reads of tiny
+ * workbooks several percent slower.
+ */
+const CHECKED_MIN_BYTES = 4 * 1024
+
+/** What a read's pull gets from a checking inflater that could not vouch for its entry. */
+const UNCHECKED: unique symbol = Symbol("unchecked")
 
 /** The archive-wide inflate budget for an archive of `archiveBytes` bytes. */
 export const inflateBudget = (archiveBytes: number, limits: Limits): number =>
@@ -203,7 +216,7 @@ const locate = (bytes: Uint8Array, directory: Directory): Result.Result<Readonly
 export const open = (
   bytes: Uint8Array,
   limits: Limits,
-  inflate: InflateRaw = inflateRawWeb
+  inflate: Inflate = defaultInflate
 ): Result.Result<Archive, MalformedFile | LimitExceeded> => {
   const read = readDirectory(bytes, limits)
   return Result.isFailure(read) ? Result.fail(read.failure) : openDirectory(bytes, read.success, limits, inflate)
@@ -214,7 +227,7 @@ export const openDirectory = (
   bytes: Uint8Array,
   directory: Directory,
   limits: Limits,
-  inflate: InflateRaw = inflateRawWeb
+  inflate: Inflate = defaultInflate
 ): Result.Result<Archive, MalformedFile> => {
   // Names are checked before the local headers.
   const keys: Array<string> = []
@@ -239,7 +252,7 @@ export const openDirectory = (
 const archive = (
   bytes: Uint8Array,
   limits: Limits,
-  inflate: InflateRaw,
+  inflate: Inflate,
   entries: ReadonlyArray<LocatedEntry>,
   byName: ReadonlyMap<string, LocatedEntry>
 ): Archive => {
@@ -345,19 +358,46 @@ const archive = (
         const checkCrc = !checked.has(entry)
         let crc = CRC32_START
         let done = false
-        const inflater = kind === "deflate" ? inflate(data) : undefined
-        if (inflater !== undefined) yield* Scope.addFinalizer(scope, Effect.sync(() => inflater.cancel()))
+        // A first read of a deflated entry (not a tiny one) goes through the
+        // checking inflater, if there is one: then the CRC-32 is not
+        // computed here. If that inflater can't vouch for the entry, the
+        // read starts over with the plain inflater and computes the CRC-32
+        // here; the first `skip` bytes it inflates are not emitted again,
+        // as they are the ones already emitted. So the read emits the same
+        // bytes and ends with the same error as a plain read.
+        const checkedBy = kind === "deflate" && checkCrc && entry.uncompressedSize >= CHECKED_MIN_BYTES ? inflate.checked : undefined
+        /** Whether the checking inflater is in use (then the CRC-32 is not computed here). */
+        let checking = checkedBy !== undefined
+        let skip = 0
+        let inflater: Inflater | undefined = kind !== "deflate"
+          ? undefined
+          : checkedBy !== undefined
+          ? checkedBy(data, { crc32: entry.crc32, size: entry.uncompressedSize })
+          : inflate.raw(data)
+        if (inflater !== undefined) yield* Scope.addFinalizer(scope, Effect.sync(() => inflater?.cancel()))
         let storedAt = 0
         // the work meter counts every output byte, re-reads included
         const meter = yield* WorkMeter
         /** The piece being handed out, and how far. */
         let piece: Uint8Array = new Uint8Array(0)
         let pieceAt = 0
+        /** The next chunk of the current inflater, or `UNCHECKED` from a checking one that could not vouch for the entry (only its chunks go through the extra promise). */
+        const nextChunk = (current: Inflater): Promise<Uint8Array | undefined | typeof UNCHECKED> =>
+          checking ? current.next().catch((error) => error instanceof Unchecked ? UNCHECKED : Promise.reject(error)) : current.next()
+        /** Starts the read over with the plain inflater (see above). */
+        const startOver = (current: Inflater) => {
+          current.cancel()
+          checking = false
+          skip = size
+          size = 0
+          inflater = inflate.raw(data)
+        }
         const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Uint8Array>, SpreadsheetError> = Effect.gen(function*() {
           // progress: each iteration emits a non-empty slice of the piece
           // (pieceAt grows), ends, or takes one more piece: a stored slice
           // (storedAt grows) or a chunk from the decompressor (which
-          // consumes input)
+          // consumes input); a read starts over with the plain inflater at
+          // most once (checking is then false for good)
           while (true) {
             if (pieceAt < piece.length) {
               yield* yieldNow
@@ -373,16 +413,23 @@ const archive = (
                 storedAt += chunk.length
               }
             } else {
-              chunk = yield* Effect.tryPromise({
-                try: () => inflater.next(),
+              const current = inflater
+              const next = yield* Effect.tryPromise({
+                try: () => nextChunk(current),
                 catch: (error) =>
                   malformed(`invalid deflate data: ${error instanceof Error && error.message !== "" ? error.message : "corrupt or truncated"}`, entry.name)
               })
+              if (next === UNCHECKED) {
+                startOver(current)
+                continue
+              }
+              chunk = next
             }
             if (chunk === undefined) {
               done = true
               inflater?.cancel()
-              const error = finish(entry, size, checkCrc ? crc32Final(crc) : undefined)
+              // a checking inflater that ended has matched the CRC-32
+              const error = finish(entry, size, !checkCrc ? undefined : checking ? entry.crc32 : crc32Final(crc))
               if (error !== undefined) return yield* Effect.fail(error)
               continue // done: the next iteration ends the stream
             }
@@ -395,9 +442,13 @@ const archive = (
               inflater?.cancel()
               return yield* Effect.fail(error)
             }
-            if (checkCrc) crc = crc32Update(crc, chunk)
+            if (checkCrc && !checking) crc = crc32Update(crc, chunk)
+            if (skip > 0 && size <= skip) {
+              yield* yieldNow // emitted before the read started over
+              continue
+            }
             piece = chunk
-            pieceAt = 0
+            pieceAt = skip > 0 && size - chunk.length < skip ? skip - (size - chunk.length) : 0 // skip what was emitted
           }
         })
         return pull
