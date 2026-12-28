@@ -554,6 +554,20 @@ describe("biff record cursor", () => {
     for (const k of [0, WIDEN - 1, WIDEN, 8192, 3 * 8192 + 5, bytes.length - 1]) expect(out.charCodeAt(k)).toBe(bytes[k])
   })
 
+  it("long runs of 8-bit characters without and with a byte from 0x80 to 0x9F give the same code units", () => {
+    // without: ASCII and 0xA0-0xFF only (the windows-1252 decoder's text); with: one C1 byte, at the start, in
+    // the middle or at the end (widened instead)
+    const plain = Array.from({ length: 3 * WIDEN }, (_, k) => (k % 3 === 0 ? 0xA0 + (k % 96) : 0x20 + (k % 95)))
+    const text = (bytes: ReadonlyArray<number>) => bytes.map((b) => String.fromCharCode(b)).join("")
+    expect(compressed(new Uint8Array(plain))).toBe(text(plain))
+    for (const c1 of [0x80, 0x81, 0x8D, 0x9F]) {
+      for (const at of [0, plain.length >> 1, plain.length - 1]) {
+        const bytes = plain.map((b, k) => (k === at ? c1 : b))
+        expect(compressed(new Uint8Array(bytes))).toBe(text(bytes))
+      }
+    }
+  })
+
   it("strings inside one segment end where their count says, whatever the next string starts with", () => {
     // 16-bit: a pair inside the string; a lead ending one string and a trail
     // starting the next are two lone surrogates, not a pair

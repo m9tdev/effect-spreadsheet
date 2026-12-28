@@ -44,16 +44,33 @@ const native = new TextDecoder(new Uint8Array(new Uint16Array([1]).buffer)[0] ==
 let widened = new Uint16Array(0)
 
 /**
+ * A windows-1252 decoder gives the character a widening gives for every
+ * byte but those from 0x80 to 0x9F, most of which it maps to characters
+ * above U+00FF (0x80 to U+20AC, the euro sign); the five it leaves unmapped
+ * (0x81, 0x8D, 0x8F, 0x90, 0x9D) it gives as U+0081 and so on, as a
+ * widening does. So its text is the widened text unless it holds a
+ * character above U+00FF, and then the run is widened instead. Decoding
+ * the bytes as they are skips the widening copy, which in some engines
+ * (JavaScriptCore) costs more than the decoding itself.
+ */
+const windows1252 = new TextDecoder("windows-1252")
+
+/** A character a windows-1252 decoder gives only for a byte from 0x80 to 0x9F. */
+const BEYOND_LATIN1 = /[^\u0000-\u00FF]/
+
+/**
  * "Compressed" (8-bit) characters are the low bytes of UTF-16 code units:
  * byte 0x80 is U+0080, not the windows-1252 euro sign (a TextDecoder with
  * "latin1" or "iso-8859-1" would be windows-1252, per the Encoding spec).
  *
  * Runs shorter than `WIDEN` go to `String.fromCharCode` as its arguments
  * through `apply` (a spread would walk them through the iterator protocol,
- * several times slower). Longer ones are widened into code units with one
- * `set` and decoded as UTF-16, several times faster per byte than `apply`
- * on long runs but slower on short ones. Every code unit a byte gives is a
- * character of its own (none is a surrogate), so both give the same text.
+ * several times slower). Longer ones go to a windows-1252 decoder (see
+ * `windows1252`), or, when its text shows a byte from 0x80 to 0x9F, are
+ * widened into code units with one `set` and decoded as UTF-16; both are
+ * several times faster per byte than `apply` on long runs but slower on
+ * short ones. Every code unit a byte gives is a character of its own (none
+ * is a surrogate), so all give the same text.
  *
  * The code units go in one array reused by every call (see `widened`), not
  * a new one per run: an array per run is garbage the size of the text
@@ -64,13 +81,15 @@ let widened = new Uint16Array(0)
 export const compressed = (bytes: Uint8Array): string => {
   const n = bytes.length
   if (n < WIDEN) return String.fromCharCode.apply(null, bytes as unknown as Array<number>)
+  const text = windows1252.decode(bytes)
+  if (!BEYOND_LATIN1.test(text)) return text
   if (n > widened.length) widened = new Uint16Array(Math.max(n, Math.min(2 * widened.length, 0xFFFF)))
   const units = widened.subarray(0, n)
   units.set(bytes)
   return native.decode(units)
 }
 
-/** The shortest run of 8-bit characters `compressed` widens and decodes, rather than passing to `String.fromCharCode`. */
+/** The shortest run of 8-bit characters `compressed` decodes, rather than passing to `String.fromCharCode`. */
 export const WIDEN = 256
 
 /**
