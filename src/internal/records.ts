@@ -321,15 +321,21 @@ const lastPerColumn = (cells: ReadonlyArray<Cell.Cell>): ReadonlyArray<Cell.Cell
   return Array.from(byColumn.values())
 }
 
-/** Keys written per emitted batch: the stream yields between batches. */
+/**
+ * Work between two yields of the records stream, in keys written plus one
+ * per row taken.
+ */
 export const BATCH_KEYS = 64 * 1024
 
 /**
- * Rows -> records as a stream. Records come out in batches of about
- * {@link BATCH_KEYS} keys with a yield before each, so a wide header times
- * many rows can't block the event loop. When a limit is hit, the records
- * already built are emitted first, then the stream fails. An invalid
- * `header` fails the stream before `rows` is pulled.
+ * Rows -> records as a stream. Records are built in steps of about
+ * {@link BATCH_KEYS} keys (one per row taken, too) with a yield between
+ * two steps, so a wide header times many rows can't block the event loop.
+ * The count runs across upstream chunks: a chunk boundary ends a batch of
+ * records but costs no yield, as the upstream reader already yields between
+ * its own bounded steps. When a limit is hit, the records already built are
+ * emitted first, then the stream fails. An invalid `header` fails the
+ * stream before `rows` is pulled.
  */
 export const recordsStream = <E, R>(
   rows: Stream.Stream<Row, E, R>,
@@ -346,6 +352,8 @@ export const recordsStream = <E, R>(
       let i = 0
       let upstreamDone = false
       let failure: LimitExceeded | undefined
+      // Work since the last yield, across pulls and upstream chunks.
+      let work = 0
       const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Record<string, unknown>>, E | LimitExceeded> = Effect.gen(
         function*() {
           // progress: each iteration consumes >= 1 row of `chunk` (i grows),
@@ -362,21 +370,21 @@ export const recordsStream = <E, R>(
               }
               continue
             }
-            yield* yieldNow
+            if (work >= BATCH_KEYS) {
+              yield* yieldNow
+              work = 0
+            }
             const out: Array<Record<string, unknown>> = []
-            let keys = 0
             // progress: i grows by one per iteration, bounded by chunk.length.
-            // Rows that give no record (the header, rows before it, blank
-            // rows) add few or no keys, so they don't end the batch; their
-            // work is bounded by the upstream chunk, which the reader already
-            // keeps to one bounded step (and which yielded before it came).
-            while (i < chunk.length && keys < BATCH_KEYS) {
+            // Each row charges its keys plus one, so rows that give no record
+            // (the header, rows before it, blank rows) still use up the step.
+            while (i < chunk.length && work < BATCH_KEYS) {
               const written = builder.push(chunk[i++]!, out)
               if (written instanceof LimitExceeded) {
                 failure = written
                 break
               }
-              keys += written
+              work += written + 1
             }
             if (out.length > 0) return out as unknown as Arr.NonEmptyReadonlyArray<Record<string, unknown>>
           }
