@@ -3,7 +3,7 @@ import { Effect, Exit, Fiber, Stream } from "effect"
 import * as Scheduler from "effect/Scheduler"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Workbook from "../src/Workbook.ts"
-import { isDefaultScheduler, messageChannelTask, type PostTask, yieldFor, yieldNow, yieldThrough } from "../src/internal/yield.ts"
+import { isDefaultScheduler, isWebKitWindow, messageChannelTask, type MessageWindow, type PostTask, windowMessageTask, yieldFor, yieldNow, yieldThrough } from "../src/internal/yield.ts"
 import * as Xlsx from "../src/xlsx/index.ts"
 import { bigXlsx } from "./helpers/big-xlsx.ts"
 import { counter, metered } from "./helpers/meter.ts"
@@ -16,6 +16,49 @@ const countingPost = () => {
     setImmediate(task)
   }
   return { counter, post }
+}
+
+const SAFARI = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+const CHROME_IOS =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.0.0 Mobile/15E148 Safari/604.1"
+const CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+const FIREFOX = "Mozilla/5.0 (X11; Linux x86_64; rv:148.0) Gecko/20100101 Firefox/148.0"
+
+/** A message event as a window dispatches it (Node's MessageEvent takes only ports as its source). */
+class WindowMessage extends Event {
+  readonly data: unknown
+  readonly source: unknown
+  constructor(data: unknown, source: unknown) {
+    super("message")
+    this.data = data
+    this.source = source
+  }
+}
+
+/**
+ * A stand-in for a browser window: an EventTarget whose `postMessage`
+ * dispatches a message from itself on a later macrotask, counting posts.
+ */
+const fakeWindow = (userAgent: string) => {
+  const target = new EventTarget()
+  const counter = { posts: 0, last: "", listeners: 0, capturing: 0 }
+  const add = target.addEventListener.bind(target)
+  const window = Object.assign(target, {
+    addEventListener: (...args: Parameters<EventTarget["addEventListener"]>) => {
+      counter.listeners++
+      if (args[2] === true) counter.capturing++
+      add(...args)
+    },
+    navigator: { userAgent },
+    postMessage: (data: string) => {
+      counter.posts++
+      counter.last = data
+      setImmediate(() => target.dispatchEvent(new WindowMessage(data, target)))
+    },
+    /** Dispatches a message that is not one of the library's. */
+    send: (data: unknown, source: unknown = target) => target.dispatchEvent(new WindowMessage(data, source))
+  })
+  return { counter, window: Object.assign(window, { window }) }
 }
 
 const yieldTimes = (yieldOnce: Effect.Effect<void>, n: number) =>
@@ -54,6 +97,61 @@ describe("reader yields", () => {
     expect(yieldFor({})).toBe(Effect.yieldNow)
     expect(yieldFor({ setImmediate: 1, MessageChannel: 1 })).toBe(Effect.yieldNow)
     expect(yieldFor({ MessageChannel: noop })).not.toBe(Effect.yieldNow)
+  })
+
+  it("post to the window on the main thread of a WebKit browser, and nowhere else", async () => {
+    expect(isWebKitWindow(fakeWindow(SAFARI).window)).toBe(true)
+    expect(isWebKitWindow(fakeWindow(CHROME_IOS).window)).toBe(true)
+    expect(isWebKitWindow(fakeWindow(CHROME).window)).toBe(false)
+    expect(isWebKitWindow(fakeWindow(FIREFOX).window)).toBe(false)
+    // a worker: no window of its own
+    expect(isWebKitWindow({ ...fakeWindow(SAFARI).window, window: undefined })).toBe(false)
+    expect(isWebKitWindow({ navigator: { userAgent: SAFARI } })).toBe(false)
+
+    const posts = async (userAgent: string, extra: Record<string, unknown> = {}) => {
+      const { counter, window } = fakeWindow(userAgent)
+      expect(await Effect.runPromise(yieldTimes(yieldFor(Object.assign(window, extra)), 5))).toBe(5)
+      return counter.posts
+    }
+    expect(await posts(SAFARI)).toBe(5)
+    expect(await posts(SAFARI, { MessageChannel: undefined })).toBe(5)
+    // Chromium and Firefox keep the MessageChannel (Node's, here)
+    expect(await posts(CHROME, { MessageChannel })).toBe(0)
+    expect(await posts(FIREFOX, { MessageChannel })).toBe(0)
+    expect(yieldFor(Object.assign(fakeWindow(SAFARI).window, { setImmediate: () => undefined }))).toBe(Effect.yieldNow)
+  })
+
+  it("post window tasks in order, one per message, each instance only its own, and hide them from the page", async () => {
+    const { counter, window } = fakeWindow(SAFARI)
+    const seen: Array<unknown> = []
+    const first = windowMessageTask(window as unknown as MessageWindow)
+    const second = windowMessageTask(window as unknown as MessageWindow)
+    const ran: Array<string> = []
+    await new Promise<void>((resolve) => {
+      first(() => ran.push("a1"))
+      second(() => ran.push("b1"))
+      // the application's own listener (browsers call capture listeners at the target first,
+      // Node's EventTarget in the order they were added: so this one comes after the library's)
+      window.addEventListener("message", (event) => seen.push((event as WindowMessage).data))
+      first(() => {
+        ran.push("a2")
+        // the page's own message, and one with a library key from another window, run nothing
+        window.send("hello")
+        window.send(counter.last, {})
+        first(() => ran.push("a3"))
+        second(() => {
+          ran.push("b2")
+          resolve()
+        })
+      })
+    })
+    expect(ran).toEqual(["a1", "b1", "a2", "a3", "b2"])
+    // one listener per instance (and the application's), however many posts; the library's
+    // listen in the capture phase, which browsers call at the target before the page's own
+    // listeners (Node's EventTarget doesn't), so stopping its messages there hides them
+    expect([counter.listeners, counter.capturing]).toEqual([3, 2])
+    // the application saw the other messages, and none of the library's own
+    expect(seen).toEqual(["hello", expect.stringMatching(/^effect-spreadsheet:yield:/)])
   })
 
   it("tell the work meter in effect each time, so it can keep the most work between two of them", async () => {
