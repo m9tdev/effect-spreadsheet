@@ -76,9 +76,10 @@ describe("xlsx: 200 000 rows", () => {
     expect(work.characters.maxPerTurn()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * PIECE_BYTES)
     expect(work.characters.turns()).toBeGreaterThanOrEqual(size / PIECE_BYTES)
 
-    // and the details pass over the same sheet, alike
+    // and the details pass over the same sheet, alike (on a fresh workbook:
+    // after the complete rows read, details give what it kept)
     const detailsWork = counters("bytes", "characters")
-    const details = await Effect.runPromise(metered(detailsWork, Workbook.sheetDetails(wb, 0)))
+    const details = await Effect.runPromise(metered(detailsWork, Workbook.sheetDetails(await Effect.runPromise(Xlsx.read(bytes)), 0)))
     expect(details.merges).toEqual([])
     expect([detailsWork.bytes.total(), detailsWork.characters.total()]).toEqual([size, work.characters.total()])
     expect(detailsWork.characters.maxPerTurn()).toBeLessThanOrEqual(CHARACTERS_PER_BYTE * PIECE_BYTES)

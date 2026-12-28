@@ -14,6 +14,7 @@ import { MalformedFile, type SpreadsheetError } from "../SpreadsheetError.ts"
 import type { Limits } from "../SpreadsheetLimits.ts"
 import type { DefinedName, Row, SheetDetails, Visibility, Workbook } from "../Workbook.ts"
 import { type CellStyles, NO_STYLES } from "./numFmt.ts"
+import { KEPT_LAYOUT_ELEMENTS, type KeptLayout } from "./sheet/layout.ts"
 import { lookup, type Named, packageRels, partRels, readers, type Rels } from "./opc.ts"
 import { fromSources, type SheetSource } from "./workbook.ts"
 import type { Archive, LocatedEntry } from "./zip/archive.ts"
@@ -72,7 +73,12 @@ export interface PackageFormat<W extends { readonly sheets: ReadonlyArray<SheetE
     archive: Archive,
     limits: Limits
   ) => Effect.Effect<ReadonlyArray<DefinedName>, SpreadsheetError>
-  readonly rows: (bytes: Stream.Stream<Uint8Array, SpreadsheetError>, context: SheetContext) => Stream.Stream<Row, SpreadsheetError>
+  /** `keep` gets the sheet's layout once a run has read the whole part without an error (`LayoutTap`), unless the tap gave up. */
+  readonly rows: (
+    bytes: Stream.Stream<Uint8Array, SpreadsheetError>,
+    context: SheetContext,
+    keep: (layout: KeptLayout) => void
+  ) => Stream.Stream<Row, SpreadsheetError>
   readonly details: (
     bytes: Stream.Stream<Uint8Array, SpreadsheetError>,
     part: string,
@@ -91,6 +97,28 @@ type SheetPart =
   | Extract<SheetSource, { readonly _tag: "NoCells" | "Broken" }>
 
 const NO_CELLS: SheetSource = { _tag: "NoCells" }
+
+/**
+ * The most layout elements the sheets of one workbook keep together
+ * (`LayoutTap` keeps at most `KEPT_LAYOUT_ELEMENTS` per sheet): a sheet
+ * whose layout would take the workbook past it keeps nothing, and its
+ * details read its part again.
+ */
+export const KEPT_WORKBOOK_ELEMENTS = 16 * KEPT_LAYOUT_ELEMENTS
+
+/** Whether two limits are the same, field by field. */
+const sameLimits = (a: Limits, b: Limits): boolean => {
+  if (a === b) return true
+  const keys = Object.keys(a) as Array<keyof Limits>
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key])
+}
+
+/** A copy of `details`, so callers never share its arrays or ranges. */
+const copyDetails = (details: SheetDetails): SheetDetails => ({
+  hiddenColumns: details.hiddenColumns.map((span) => ({ ...span })),
+  merges: details.merges.map((range) => ({ ...range })),
+  ...(details.dimension === undefined ? {} : { dimension: { ...details.dimension } })
+})
 
 /**
  * Where each format keeps its workbook part when the package relationships
@@ -152,6 +180,8 @@ export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntr
 
     // Each sheet reads its part as its own reader: reading it again is free,
     // and sheets that share a part (Excel never writes this) each pay for it.
+    // The layout elements the sheets keep, together (KEPT_WORKBOOK_ELEMENTS).
+    let keptElements = 0
     const sourceOf = (part: SheetPart, index: number): SheetSource => {
       switch (part._tag) {
         case "NoCells":
@@ -162,6 +192,30 @@ export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntr
         case "Part": {
           const entry = part.entry
           const reader = readers.sheet(index)
+          // The layout the last rows run that read the whole part without an
+          // error kept, with the limits it ran under. A details call with the
+          // same limits gives it instead of reading the part again, and gives
+          // what that read would: the rows run read the same bytes (an entry's
+          // bytes don't change, and a re-read by this reader costs no inflate
+          // budget and skips the checked CRC-32) through the same tokenizer or
+          // record splitter, with the same limits; and those check skipped
+          // content (the cells the details pass skips) as they do read content.
+          // The details pass meets the same layout elements in the same order
+          // (the XLSX rules table and the XLSB scope are shared), and the rows
+          // run handed each to the details pass's own code (`LayoutTap`), none
+          // of which failed. So the only errors the details pass can find, in
+          // the part, a layout element, or at its end, are ones the rows run
+          // would have found first. Kept for the workbook's life, or until a
+          // later complete run replaces it: at most KEPT_LAYOUT_ELEMENTS
+          // elements' spans and merges, and KEPT_WORKBOOK_ELEMENTS over all
+          // sheets.
+          let kept: { readonly limits: Limits; readonly layout: KeptLayout } | undefined
+          const keep = (limits: Limits) => (layout: KeptLayout): void => {
+            const total = keptElements - (kept?.layout.elements ?? 0) + layout.elements
+            if (total > KEPT_WORKBOOK_ELEMENTS) return
+            keptElements = total
+            kept = { limits, layout }
+          }
           return {
             _tag: "Cells",
             rows: (effective) =>
@@ -172,8 +226,12 @@ export const readPackage = <W extends { readonly sheets: ReadonlyArray<SheetEntr
                   styles,
                   date1904: workbook.date1904,
                   limits: effective
-                }))),
-            details: (effective) => f.details(archive.read(entry, reader, effective), entry.name, effective)
+                }, keep(effective)))),
+            details: (effective) => {
+              const found = kept
+              if (found !== undefined && sameLimits(found.limits, effective)) return Effect.sync(() => copyDetails(found.layout.builder.result()))
+              return f.details(archive.read(entry, reader, effective), entry.name, effective)
+            }
           }
         }
       }

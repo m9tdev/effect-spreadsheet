@@ -47,11 +47,13 @@ import type { Row } from "../../Workbook.ts"
 import { decoded, step } from "../decode.ts"
 import { type CellStyles, numberCell, type NumberFormat, withNumFmt } from "../numFmt.ts"
 import { parseCellRef } from "../refs.ts"
+import { type KeptLayout, LayoutTap } from "../sheet/layout.ts"
 import { RowBuilder } from "../sheet/rows.ts"
 import { xmlDecoder } from "../xml/parse.ts"
 import * as Attr from "../xml/attributes.ts"
 import { type Opened, rulesHandler } from "../xml/rules.ts"
 import type { XmlAttributes, XmlHandler } from "../xml/tokenizer.ts"
+import { layoutElements } from "./details.ts"
 import { malformed, NINE_DIGITS, RichString } from "./parts.ts"
 import { sheetRules } from "./sheetRules.ts"
 
@@ -115,15 +117,24 @@ export class SheetRows implements XmlHandler {
   readonly open: XmlHandler["open"]
   readonly close: XmlHandler["close"]
 
-  constructor(context: SheetContext) {
+  /**
+   * `tap`, when given, gets the layout elements the pass meets (`<dimension>`,
+   * `<col>`, `<mergeCell>`), read by the details pass's own code
+   * (`layoutElements`); its errors are the tap's, not the rows'.
+   */
+  constructor(context: SheetContext, tap?: LayoutTap) {
     this.context = context
     const part = context.part
+    const layout = tap === undefined ? undefined : layoutElements(part, tap.layout)
     this.rows = new RowBuilder<At>(context.limits, {
       cellOutsideRow: "ignore",
       malformed: (reason) => malformed(reason, part),
       cellInOtherRow: (row, ref) => malformed(`cell ${JSON.stringify((ref ?? "").slice(0, 20))} in row ${row + 1}`, part)
     })
     const handler = rulesHandler(sheetRules(part, {
+      dimension: layout === undefined ? {} : { open: (attributes) => tap!.element(layout.dimension, attributes) },
+      col: layout === undefined ? {} : { open: (attributes) => tap!.element(layout.col, attributes) },
+      mergeCell: layout === undefined ? {} : { open: (attributes) => tap!.element(layout.mergeCell, attributes) },
       row: {
         open: (attributes) => this.openRow(attributes),
         close: () => this.rows.closeRow()
@@ -287,14 +298,18 @@ export class SheetRows implements XmlHandler {
 
 /**
  * Rows of a worksheet part, given its byte stream. Re-runnable when the
- * input is. The tokenizer hands its work to the work meter.
+ * input is. The tokenizer hands its work to the work meter. `keep`, when
+ * given, gets the sheet's layout (`LayoutTap`) once a run has read the
+ * whole part without an error, unless the tap gave up.
  */
 export const sheetRows = (
   bytes: Stream.Stream<Uint8Array, SpreadsheetError>,
-  context: SheetContext
+  context: SheetContext,
+  keep?: (layout: KeptLayout) => void
 ): Stream.Stream<Row, SpreadsheetError> =>
   decoded(bytes, (meter) => {
-    const rows = new SheetRows(context)
+    const tap = keep === undefined ? undefined : new LayoutTap(context.limits)
+    const rows = new SheetRows(context, tap)
     const xml = xmlDecoder(rows, context.limits, context.part, meter)
     return {
       feed: (piece) => {
@@ -303,6 +318,8 @@ export const sheetRows = (
       },
       end: () => {
         const error = xml.end().error
+        const kept = error === undefined ? tap?.result() : undefined
+        if (kept !== undefined) keep!(kept)
         return step(rows.take(), error)
       }
     }
