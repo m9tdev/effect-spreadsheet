@@ -12,7 +12,7 @@ Read PLAN.md first. This is the project's rulebook.
   inflates through Node's own zlib streams, reached through
   `process.getBuiltinModule` (not an import), because Node's
   `DecompressionStream` hands out 16 KiB chunks through web-stream
-  adapters, which make big XLSX and XLSB reads there 3-11% slower
+  adapters, which cost big XLSX and XLSB reads there 1-15% of their time
   (`src/internal/zip/inflate.ts`). Every other runtime, every other read,
   and every entry that path can't vouch for take `DecompressionStream`,
   with the same results.
