@@ -216,16 +216,31 @@ const cell = (row: number): fc.Arbitrary<string> =>
 
 const ROW_ATTRIBUTES = fc.oneof(
   { weight: 4, arbitrary: fc.constant("") },
-  { weight: 2, arbitrary: pick(" spans=\"1:3\"", " hidden=\"1\"", " spans=\"1:3\" ht=\"15\"") },
-  { weight: 1, arbitrary: pick(" r=\"x\"", " r=\"0\"") }
+  { weight: 2, arbitrary: pick(" spans=\"1:3\"", " hidden=\"1\"", " spans=\"1:3\" ht=\"15\"", " spans=\"1:3\" x14ac:dyDescent=\"0.25\"") },
+  // LibreOffice's, on every row
+  {
+    weight: 2,
+    arbitrary: pick(
+      " customFormat=\"false\" ht=\"12.8\" hidden=\"false\" customHeight=\"false\" outlineLevel=\"0\" collapsed=\"false\"",
+      " s=\"1\" customFormat=\"true\" ht=\"12.8\" hidden=\"true\" customHeight=\"false\" outlineLevel=\"0\" collapsed=\"false\""
+    )
+  },
+  {
+    weight: 1,
+    arbitrary: pick(
+      " r=\"x\"", " r=\"0\"", " r=\"007\"", " hidden=\"0\"", " hidden=\"TRUE\"", " hidden=\"\"", " hidden=\"t&#114;ue\"", " hidden=\"1\t\"",
+      " ht='1'", " ht=\"1\" ht=\"2\"", " xmlns:x=\"urn:a\"", " a&b=\"1\"", " ht=\"&amp;\"", " a:b:c=\"1\"", " ht =\"1\"", "\tht=\"1\"",
+      " a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\" f=\"6\" g=\"7\""
+    )
+  }
 )
 /** A row numbered `index` (1-based), written with its `r` or without. */
 const row = (index: number): fc.Arbitrary<string> =>
   fc.oneof(
     {
       weight: 8,
-      arbitrary: fc.tuple(fc.option(fc.constant(` r="${index}"`), { freq: 6, nil: "" }), ROW_ATTRIBUTES, fc.array(fc.tuple(TEXT_GAP, cell(index)), { maxLength: 6 }))
-        .map(([r, a, cells]) => `<row${r}${a}>${cells.map(([g, c]) => g + c).join("")}</row>`)
+      arbitrary: fc.tuple(fc.option(fc.constant(` r="${index}"`), { freq: 6, nil: "" }), ROW_ATTRIBUTES, fc.nat(7), fc.array(fc.tuple(TEXT_GAP, cell(index)), { maxLength: 6 }))
+        .map(([r, a, order, cells]) => `<row${order === 0 ? a + r : r + a}>${cells.map(([g, c]) => g + c).join("")}</row>`)
     },
     { weight: 1, arbitrary: ROW_ATTRIBUTES.map((a) => `<row r="${index}"${a}/>`) },
     { weight: 1, arbitrary: pick("<c r=\"A1\"><v>1</v></c>", `<x:row r="${index}"><x:c><x:v>1</x:v></x:c></x:row>`, "<row><row/></row>", " ") }

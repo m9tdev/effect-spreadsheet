@@ -60,7 +60,7 @@ export type Opened = Handled | "skip"
  * them over from the rules: no rules run for a child the reader reads, so
  * it must do what they would do.
  */
-export type TextRequest = Pick<XmlElement, "collect" | "omitText" | "readChildren">
+export type TextRequest = Pick<XmlElement, "collect" | "omitText" | "readChildren" | "readChildTags">
 
 /** What to do with the elements one path matches. */
 export interface XmlRule {
