@@ -16,6 +16,13 @@ export interface Inflater {
    * before the error have been returned (see `inflateRawWeb` for its limit).
    */
   readonly next: () => Promise<Uint8Array | undefined>
+  /**
+   * Where the whole output is already there (the one-call inflate): what
+   * the next call of `next` would give, at once, without a promise. A
+   * reader then takes each chunk in the same step that asked for it.
+   * Calls of `nextNow` and `next` take from the same chunks.
+   */
+  readonly nextNow?: () => Uint8Array | undefined
   /** Stops decompressing and releases the resources (idempotent). */
   readonly cancel: () => void
 }
@@ -248,14 +255,16 @@ const inflateWhole = (zlib: NodeZlib, compressed: Uint8Array, size: number): Uin
 const chunksOf = (output: Uint8Array): Inflater => {
   let at = 0
   let cancelled = false
+  // progress: each call hands out the next chunk (at grows) or the end
+  const nextNow = (): Uint8Array | undefined => {
+    if (cancelled || at >= output.length) return undefined
+    const chunk = output.subarray(at, Math.min(output.length, at + NODE_CHUNK_BYTES))
+    at += chunk.length
+    return chunk
+  }
   return {
-    // progress: each call hands out the next chunk (at grows) or the end
-    next: async () => {
-      if (cancelled || at >= output.length) return undefined
-      const chunk = output.subarray(at, Math.min(output.length, at + NODE_CHUNK_BYTES))
-      at += chunk.length
-      return chunk
-    },
+    next: async () => nextNow(),
+    nextNow,
     cancel: () => {
       cancelled = true
     }

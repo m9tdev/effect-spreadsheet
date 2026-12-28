@@ -107,6 +107,12 @@ describe("Node's zlib for small entries", () => {
     expect(streams()).toBe(0)
     expect(got).toEqual(expected)
     expect(concat(got.chunks)).toEqual(data)
+    // the same chunks at once, without a promise
+    const now = inflateRawWith(zlib!)(compressed, data.length)
+    const chunks: Array<Uint8Array> = []
+    // progress: each call hands out the next chunk (at most 17 here) or the end
+    for (let chunk = now.nextNow!(); chunk !== undefined; chunk = now.nextNow!()) chunks.push(chunk.slice())
+    expect(chunks).toEqual(expected.chunks)
   })
 
   it("is what the default inflate uses in Node", async () => {
@@ -122,8 +128,10 @@ describe("Node's zlib for small entries", () => {
     const compressed = await deflateRaw(text(40_000))
     const inflater = inflateRawWith(zlib!)(compressed, 40_000)
     expect(await inflater.next()).toHaveLength(16 * 1024)
+    expect(inflater.nextNow!()).toHaveLength(16 * 1024)
     inflater.cancel()
     expect(await inflater.next()).toBeUndefined()
+    expect(inflater.nextNow!()).toBeUndefined()
   })
 
   /** Cases the one-call inflate can't vouch for: compressed data, and the size the directory declares. */

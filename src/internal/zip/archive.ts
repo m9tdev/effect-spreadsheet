@@ -372,6 +372,8 @@ const archive = (
                 chunk = data.subarray(storedAt, Math.min(data.length, storedAt + SLICE_BYTES))
                 storedAt += chunk.length
               }
+            } else if (inflater.nextNow !== undefined) {
+              chunk = inflater.nextNow() // output already there: no promise to wait on
             } else {
               chunk = yield* Effect.tryPromise({
                 try: () => inflater.next(),
