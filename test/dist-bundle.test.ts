@@ -4,8 +4,9 @@
  * These tests build both into a temporary folder and check that the joined
  * package exports what tsc's modules export, from every entry point in
  * package.json, with the same objects shared between entry points (one
- * error class, not a copy per chunk), and that its source maps still lead
- * to the right lines of src.
+ * error class, not a copy per chunk), that effect, the peer dependency,
+ * stays an import rather than being copied in, and that its source maps
+ * still lead to the right lines of src.
  */
 import { execFileSync } from "node:child_process"
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
@@ -105,6 +106,26 @@ describe("the built package", () => {
     for (const path of joined) expect(path.startsWith("chunks/") || tsc.includes(path)).toBe(true)
     expect(joined.filter((path) => path.startsWith("internal/"))).toEqual([])
     expect(joined.length * 2).toBeLessThan(tsc.length)
+  })
+
+  it("leaves effect out of the joined files: they import the same effect modules as tsc's", () => {
+    // every module the files import or re-export by a bare name (not a
+    // relative path), in statements that start a line (unlike the examples
+    // in doc comments)
+    const bare = (dir: string) => {
+      const names = new Set<string>()
+      for (const path of scripts(dir)) {
+        const code = readFileSync(path, "utf8")
+        for (const match of code.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s*["']([^"'.][^"']*)["']|^import\s*["']([^"'.][^"']*)["']/gm)) {
+          names.add(match[1] ?? match[2]!)
+        }
+      }
+      return [...names].sort()
+    }
+    const before = bare(plain)
+    expect(before).toContain("effect")
+    expect(before.every((name) => name === "effect" || name.startsWith("effect/"))).toBe(true)
+    expect(bare(bundled)).toEqual(before)
   })
 
   it("maps each top-level declaration of the joined files back to its line in src", () => {
