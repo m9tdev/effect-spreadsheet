@@ -1,4 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs"
+import { Duplex } from "node:stream"
+import zlib from "node:zlib"
 import { Effect, Exit, Stream } from "effect"
 import * as Result from "effect/Result"
 import { describe, expect, it } from "vitest"
@@ -6,7 +8,16 @@ import { WorkMeter } from "../src/internal/meter.ts"
 import { type Archive, inflateBudget, type LocatedEntry, open } from "../src/internal/zip/archive.ts"
 import { crc32, CRC32_START, crc32Final, crc32Update } from "../src/internal/zip/crc32.ts"
 import { readDirectory, type ZipEntry } from "../src/internal/zip/directory.ts"
-import type { Inflater, InflateRaw } from "../src/internal/zip/inflate.ts"
+import {
+  type Decompression,
+  HOLD_BACK_BYTES,
+  type Inflater,
+  type InflateRaw,
+  inflateGzipWeb,
+  inflateGzipWith,
+  inflateRawWeb,
+  Unchecked
+} from "../src/internal/zip/inflate.ts"
 import { SLICE_BYTES } from "../src/internal/bytes.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
 import { type Counter, counter } from "./helpers/meter.ts"
@@ -24,8 +35,9 @@ interface Opened extends Archive {
   readonly inflated: Counter
 }
 
+/** Opens `bytes` with the default inflate implementation, or with `inflate` as the plain inflater and none that checks. */
 const openOk = (bytes: Uint8Array, l = limits, inflate?: InflateRaw): Opened => {
-  const opened = inflate === undefined ? open(bytes, l) : open(bytes, l, inflate)
+  const opened = inflate === undefined ? open(bytes, l) : open(bytes, l, { raw: inflate })
   if (Result.isFailure(opened)) throw new Error(`open failed: ${opened.failure._tag} ${(opened.failure as { reason?: string }).reason}`)
   const archive = opened.success
   const inflated = counter("bytes")
@@ -625,5 +637,271 @@ describe("zip archive: the CRC-32 is checked until one read matches it", () => {
     output = enc("abd")
     const changed = await readAllExit(archive, "a.xml")
     expect(Exit.isSuccess(changed) && new TextDecoder().decode(changed.value)).toBe("abd")
+  })
+})
+
+describe("zip archive: the platform checks the CRC-32 of deflated entries", () => {
+  /** What a read hands out (as base64: comparing strings is much faster than comparing byte arrays), and how it ends. */
+  const outcome = async (archive: Archive) => {
+    const parts: Array<Uint8Array> = []
+    const exit = await Effect.runPromise(Effect.exit(Stream.runForEach(archive.read(archive.entries[0]!, "test"), (slice) => Effect.sync(() => void parts.push(slice.slice())))))
+    const error = Exit.isSuccess(exit) ? undefined : failureOf(exit)
+    // the error's tag and fields (toEqual compares errors by message only)
+    const bytes = concat(parts)
+    return { size: bytes.length, bytes: Buffer.from(bytes).toString("base64"), error: error === undefined ? undefined : { tag: error._tag, ...error } }
+  }
+  /** Reads the entry twice through the default reader and through the plain inflater alone, which checks the CRC-32 itself. */
+  const both = async (zip: Uint8Array) => {
+    const plain = Result.getOrThrow(open(zip, limits, { raw: inflateRawWeb }))
+    const checked = Result.getOrThrow(open(zip, limits))
+    return { plain: [await outcome(plain), await outcome(plain)], checked: [await outcome(checked), await outcome(checked)] }
+  }
+  /** A one-entry zip of raw deflate data, with the directory's CRC-32 and size as given. */
+  const rawZip = (data: Uint8Array, crc32: number, uncompressedSize: number) =>
+    buildZip([{ name: "e.bin", data, method: "store", methodCode: 8, crc32, uncompressedSize, zip64: uncompressedSize >= 2 ** 32 }])
+
+  /**
+   * An unfinished dynamic block in which a 258-byte match costs 2 bits (the
+   * code of length 285 and the distance code are both "0"): a literal, then
+   * 50 matches. Zero bytes after it inflate as more matches.
+   */
+  const matchesOf2Bits = (): Uint8Array => {
+    const bits: Array<number> = []
+    const put = (value: number, n: number) => {
+      for (let i = 0; i < n; i++) bits.push((value >> i) & 1)
+    }
+    const code = (value: number, n: number) => {
+      for (let i = n - 1; i >= 0; i--) bits.push((value >> i) & 1)
+    }
+    put(0, 1) // not the last block
+    put(2, 2) // dynamic Huffman codes
+    put(286 - 257, 5)
+    put(2 - 1, 5)
+    put(19 - 4, 4)
+    // code lengths 0, 1, 2 and 18 (a run of zeros) get 2-bit codes 00, 01, 10, 11
+    const lengthCodes: Record<number, number> = { 0: 0, 1: 1, 2: 2, 18: 3 }
+    for (const symbol of [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]) put(symbol in lengthCodes ? 2 : 0, 3)
+    // 'a' and the end of block 2 bits, length 258 1 bit; distances 1 and 2, 1 bit each
+    const lengths = new Array<number>(288).fill(0)
+    lengths[97] = 2
+    lengths[256] = 2
+    lengths[285] = 1
+    lengths[286] = 1
+    lengths[287] = 1
+    // progress: i increases by at least 1 per iteration
+    for (let i = 0; i < lengths.length;) {
+      let j = i
+      while (j < lengths.length && lengths[j] === 0 && j - i < 138) j++
+      if (j - i >= 11) {
+        code(lengthCodes[18]!, 2)
+        put(j - i - 11, 7)
+        i = j
+      } else {
+        code(lengthCodes[lengths[i]!]!, 2)
+        i++
+      }
+    }
+    code(2, 2) // 'a'
+    for (let k = 0; k < 50; k++) code(0, 2) // length 258, distance 1
+    const bytes = new Uint8Array(Math.ceil(bits.length / 8))
+    bits.forEach((bit, k) => {
+      bytes[k >> 3]! |= bit << (k & 7)
+    })
+    return bytes
+  }
+
+  /** A gzip member header, as the checking inflater writes it. */
+  const gzipHeader = new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff])
+  /**
+   * An empty deflate stream, its gzip trailer and a gzip header, then
+   * `deflate`: in the gzip envelope, a second member after an empty one.
+   * The plain inflater fails on it (data after the deflate end).
+   */
+  const secondMember = async (deflate: Uint8Array) => concat([await deflateRaw(new Uint8Array(0)), new Uint8Array(8), gzipHeader, deflate])
+  /** The platform's decompression streams, with every format asked for in `made`. */
+  const counting = (made: Array<string>, gzip: Decompression = (format) => new DecompressionStream(format)): Decompression => (format) => {
+    made.push(format)
+    return format === "gzip" ? gzip(format) : new DecompressionStream(format)
+  }
+  /** A gzip decompressor that decodes every member, as Bun's does: Node's zlib gunzip. */
+  const everyMember: Decompression = () => Duplex.toWeb(zlib.createGunzip()) as ReturnType<Decompression>
+
+  it("a decompressor that decodes a second gzip member is asked once and not used: a crafted entry fails as with the plain inflater", async () => {
+    const data = new Uint8Array(50_000).map((_, i) => 97 + ((i * i) % 23))
+    const zip = await rawZip(await secondMember(await deflateRaw(data)), testCrc32(data), data.length)
+    // the stand-in does decode the crafted entry in its envelope without an error
+    const trailer = new Uint8Array(8)
+    new DataView(trailer.buffer).setUint32(0, testCrc32(data), true)
+    new DataView(trailer.buffer).setUint32(4, data.length, true)
+    const enveloped = concat([gzipHeader, await secondMember(await deflateRaw(data)), trailer])
+    expect(Buffer.compare(zlib.gunzipSync(enveloped), data)).toBe(0)
+    const made: Array<string> = []
+    const plain = Result.getOrThrow(open(zip, limits, { raw: inflateRawWeb }))
+    const checked = Result.getOrThrow(open(zip, limits, { raw: inflateRawWeb, checked: inflateGzipWith(counting(made, everyMember)) }))
+    const expected = [await outcome(plain), await outcome(plain)]
+    expect(expected[0]!.error).toMatchObject({ _tag: "MalformedFile", part: "e.bin" })
+    expect([await outcome(checked), await outcome(checked)]).toEqual(expected)
+    // the read after the answer doesn't ask again
+    const other = Result.getOrThrow(open(await rawZip(await deflateRaw(data), testCrc32(data), data.length), limits, {
+      raw: inflateRawWeb,
+      checked: inflateGzipWith(counting(made, everyMember))
+    }))
+    expect((await outcome(other)).error).toBeUndefined()
+    expect(made).toEqual(["gzip", "gzip"])
+  })
+
+  it("a decompressor that rejects a second gzip member is asked once, then checks every first read of a deflated entry", async () => {
+    const data = new Uint8Array(50_000).map((_, i) => 97 + ((i * i) % 23))
+    const zip = await rawZip(await deflateRaw(data), testCrc32(data), data.length)
+    const made: Array<string> = []
+    const checked = inflateGzipWith(counting(made))
+    for (let k = 0; k < 2; k++) {
+      const archive = Result.getOrThrow(open(zip, limits, { raw: inflateRawWeb, checked }))
+      const first = await outcome(archive)
+      expect(first.error).toBeUndefined()
+      expect(first.bytes).toBe(Buffer.from(data).toString("base64"))
+    }
+    // the question, then one checking stream per first read, and no plain stream
+    expect(made).toEqual(["gzip", "gzip", "gzip"])
+  })
+
+  it("where the platform has no gzip decompressor, reads take the plain inflater", async () => {
+    const data = new Uint8Array(50_000).map((_, i) => 97 + ((i * i) % 23))
+    const zip = await rawZip(await deflateRaw(data), testCrc32(data), data.length)
+    const checked = inflateGzipWith(counting([], () => {
+      throw new TypeError("unsupported format")
+    }))
+    const archive = Result.getOrThrow(open(zip, limits, { raw: inflateRawWeb, checked }))
+    const first = await outcome(archive)
+    expect(first.error).toBeUndefined()
+    expect(first.bytes).toBe(Buffer.from(data).toString("base64"))
+  })
+
+  it("a checking inflater cancelled while the decompressor is being asked makes no stream and ends", async () => {
+    const data = await deflateRaw(new Uint8Array(10_000).fill(97))
+    const made: Array<string> = []
+    const inflater = inflateGzipWith(counting(made))(data, { crc32: 0, size: 10_000 })
+    const first = inflater.next()
+    inflater.cancel()
+    expect(await first).toBeUndefined()
+    expect(made).toEqual(["gzip"])
+  })
+
+  it("the gzip inflater vouches for an intact entry of several slices, and rejects a wrong CRC-32 or size with Unchecked", async () => {
+    // 16 letters at random: Huffman-coded, in more than two 64 KiB slices
+    let x = 11
+    const data = new Uint8Array(300_000).map(() => {
+      x ^= x << 13
+      x ^= x >>> 17
+      x ^= x << 5
+      return 97 + (x & 15)
+    })
+    const compressed = await deflateRaw(data)
+    expect(compressed.length).toBeGreaterThan(2 * 64 * 1024)
+    const drain = async (crc32: number, size: number) => {
+      const inflater = inflateGzipWeb(compressed, { crc32, size })
+      const parts: Array<Uint8Array> = []
+      try {
+        // progress: each chunk consumes output, the stream ends or rejects
+        for (let chunk = await inflater.next(); chunk !== undefined; chunk = await inflater.next()) parts.push(chunk)
+        return { bytes: concat(parts), error: undefined }
+      } catch (error) {
+        return { bytes: concat(parts), error }
+      } finally {
+        inflater.cancel()
+      }
+    }
+    const crc = testCrc32(data)
+    const intact = await drain(crc, data.length)
+    expect(intact.error).toBeUndefined()
+    expect(Buffer.compare(intact.bytes, data)).toBe(0)
+    for (const [crc32, size] of [[crc ^ 1, data.length], [crc, data.length + 1]] as const) {
+      const damaged = await drain(crc32, size)
+      expect(damaged.error).toBeInstanceOf(Unchecked)
+      // the last HOLD_BACK_BYTES are never handed out by a stream that fails
+      expect(damaged.bytes.length).toBeLessThanOrEqual(data.length - HOLD_BACK_BYTES)
+      expect(Buffer.compare(damaged.bytes, data.subarray(0, damaged.bytes.length))).toBe(0)
+    }
+  })
+
+  it("a read that starts over with the plain inflater emits each byte once, whatever chunks either inflater makes", async () => {
+    const data = new Uint8Array(10_000).map((_, i) => (i * 7) % 251)
+    const zip = await buildZip([{ name: "e.bin", data, method: "deflate" }])
+    /** An inflater that hands out `bytes` in chunks of `sizes` (cycled), then ends or rejects with `error`. */
+    const chunked = (bytes: Uint8Array, sizes: ReadonlyArray<number>, error?: Error): Inflater => {
+      let at = 0
+      let k = 0
+      return {
+        next: async () => {
+          if (at < bytes.length) {
+            const chunk = bytes.subarray(at, Math.min(bytes.length, at + sizes[k++ % sizes.length]!))
+            at += chunk.length
+            return chunk
+          }
+          if (error !== undefined) throw error
+          return undefined
+        },
+        cancel: () => {}
+      }
+    }
+    // the checking inflater gives up after 4321 bytes, cut across the plain inflater's chunks
+    const archive = Result.getOrThrow(open(zip, limits, {
+      raw: () => chunked(data, [1000, 3000]),
+      checked: () => chunked(data.subarray(0, 4321), [700, 1234], new Unchecked("mismatch"))
+    }))
+    const read = async () => concat(await Effect.runPromise(Stream.runCollect(archive.read(archive.entries[0]!, "test"))))
+    expect(Buffer.compare(await read(), data)).toBe(0)
+    // the plain read checked the CRC-32: a re-read uses the plain inflater alone
+    expect(Buffer.compare(await read(), data)).toBe(0)
+  })
+
+  it("a truncated entry whose trailer bytes would inflate as matches hands out only what the plain inflater does", async () => {
+    // a CRC-32 and size whose bytes are mostly zero: 8 KB more output from the trailer
+    const { plain, checked } = await both(await rawZip(matchesOf2Bits(), 0, 0x01000000))
+    expect(plain[0]!.size).toBeGreaterThan(50 * 258)
+    expect(plain[0]!.error).toMatchObject({ _tag: "MalformedFile", part: "e.bin" })
+    expect(checked).toEqual(plain)
+  })
+
+  it("damaged deflated entries hand out the same bytes and fail with the same error as with the plain inflater", async () => {
+    // 16 letters at random: Huffman-coded, in more than one 64 KiB slice
+    let x = 7
+    const data = new Uint8Array(200_000).map(() => {
+      x ^= x << 13
+      x ^= x >>> 17
+      x ^= x << 5
+      return 97 + (x & 15)
+    })
+    const good = await deflateRaw(data)
+    expect(good.length).toBeGreaterThan(64 * 1024)
+    const crc = testCrc32(data)
+    const flipped = good.slice()
+    flipped[good.length - 1000] ^= 0x10
+    const trailer = new Uint8Array(8)
+    new DataView(trailer.buffer).setUint32(0, crc, true)
+    new DataView(trailer.buffer).setUint32(4, data.length, true)
+    const cases: Array<[string, Uint8Array, number, number]> = [
+      ["intact", good, crc, data.length],
+      ["wrong CRC-32", good, crc ^ 1, data.length],
+      ["size one more", good, crc, data.length + 1],
+      ["size one less", good, crc, data.length - 1],
+      ["size 2^32 more (the gzip size is mod 2^32)", good, crc, data.length + 2 ** 32],
+      ["size and CRC-32 wrong", good, crc ^ 1, data.length + 1],
+      ["truncated in the middle", good.subarray(0, good.length >> 1), crc, data.length],
+      ["truncated by 1 byte", good.subarray(0, good.length - 1), crc, data.length],
+      ["truncated by 8 bytes", good.subarray(0, good.length - 8), crc, data.length],
+      ["a bit flipped", flipped, crc, data.length],
+      ["a junk byte after the end", concat([good, new Uint8Array([7])]), crc, data.length],
+      ["its trailer after the end", concat([good, trailer]), crc, data.length],
+      ["a second gzip member after an empty first one", await secondMember(good), crc, data.length],
+      ["no data", new Uint8Array(0), 0, 0],
+      ["a truncated stored block", new Uint8Array([0, 0xff, 0xff, 0, 0, 1, 2, 3]), 0, 100_000]
+    ]
+    for (const [label, body, crc32, size] of cases) {
+      const { plain, checked } = await both(await rawZip(body, crc32, size))
+      expect(checked, label).toEqual(plain)
+      if (label === "intact") expect(plain[0]!.bytes, label).toBe(Buffer.from(data).toString("base64"))
+      else expect(plain[0]!.error, label).toBeDefined()
+    }
   })
 })

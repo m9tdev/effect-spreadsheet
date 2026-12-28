@@ -131,7 +131,7 @@ describe("xlsb: 200 000 rows", () => {
       }
     }
     const limits = SpreadsheetLimits.defaults
-    const archive = Result.getOrThrow(open(await buildZip([{ name: "one.bin", data: part }]), limits, onePiece))
+    const archive = Result.getOrThrow(open(await buildZip([{ name: "one.bin", data: part }]), limits, { raw: onePiece }))
     const entry = archive.find("one.bin")!
     const context = { part: "one.bin", strings: undefined, styles: NO_STYLES, date1904: false, limits }
     let rows = 0
