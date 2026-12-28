@@ -3,9 +3,12 @@
  * ("mutant") on the src/ lines this branch adds or changes against a base
  * (main by default; lines this diff moves unchanged are skipped), runs
  * the tests that import the changed file, and lists every mutant that no
- * test catches. A surviving mutant is a bug the tests would let through:
- * add a test that fails with it, or say in the PR why the mutant is
- * equivalent (same behaviour as the original).
+ * test catches. A mutant is caught only when a test fails on its own terms
+ * (an assertion or a thrown error); a run that times out, crashes or fails
+ * only on timing is "unknown" (see scripts/mutants-verdict.ts), is retried
+ * once, and is listed apart. A surviving mutant is a bug the tests would
+ * let through: add a test that fails with it, or say in the PR why the
+ * mutant is equivalent (same behaviour as the original).
  *
  * Mutations: < <= > >= swapped, === and !== swapped, && and || swapped,
  * `x = y` made `x += y` and `x += y` made `x = y`, `+ 1` and `- 1` dropped,
@@ -14,16 +17,17 @@
  * Run: node scripts/mutants.ts [--base <ref>] [--max N] [--jobs N]
  *        [--timeout S] [--only <path substring>] [--list]
  *      (defaults: main, 40 mutants spread over the changed lines, 3 jobs,
- *       300 s per test run; a run past the timeout counts as caught;
+ *       300 s per test run; a run past the timeout is unknown, not caught;
  *       --list prints the mutants it would test and stops.)
- * Exit code 1 when a mutant survives. Each job uses its own detached
- * worktree of HEAD in the system temp folder, removed at the end; commit
- * first, since uncommitted changes are not tested.
+ * Exit code 1 when a mutant survives or stays unknown. Each job uses its
+ * own detached worktree of HEAD in the system temp folder, removed at the
+ * end; commit first, since uncommitted changes are not tested.
  */
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { runTests, type Verdict } from "./mutants-verdict.ts"
 
 const args = process.argv.slice(2)
 const flag = (name: string, fallback: string): string => {
@@ -153,20 +157,16 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   })
 }
 // the tests that import the mutated file, directly or not
-const vitest = (cwd: string, srcFile: string): Promise<"pass" | "fail" | "timeout"> =>
-  new Promise((done) => {
-    const child = spawn("pnpm", ["exec", "vitest", "related", "--run", "--bail=1", "--reporter=dot", "--passWithNoTests", srcFile], { cwd, stdio: "ignore", detached: true })
-    running.add(child.pid!)
-    const timer = setTimeout(() => {
-      try { process.kill(-child.pid!, "SIGKILL") } catch {}
-      done("timeout")
-    }, timeoutS * 1000)
-    child.on("exit", (code) => {
-      running.delete(child.pid!)
-      clearTimeout(timer)
-      done(code === 0 ? "pass" : "fail")
-    })
+const vitest = (cwd: string, srcFile: string): Promise<Verdict> =>
+  runTests({
+    command: "pnpm",
+    args: ["exec", "vitest", "related", "--run", "--bail=1", "--reporter=json", `--outputFile=${join(cwd, ".mutants-report.json")}`, "--passWithNoTests", srcFile],
+    cwd,
+    reportFile: join(cwd, ".mutants-report.json"),
+    timeoutMs: timeoutS * 1000,
+    running
   })
+const show = (v: Verdict): string => v.kind === "pass" ? "SURVIVED" : v.kind === "caught" ? "caught  " : "unknown "
 
 try {
   // progress: i up to jobs
@@ -177,6 +177,8 @@ try {
     sh(dir, "pnpm", "install", "--frozen-lockfile", "--offline", "--silent")
   }
   const survivors: Array<Mutant> = []
+  const unknown: Array<{ m: Mutant; reason: string }> = []
+  let caught = 0
   let index = 0
   const worker = async (dir: string) => {
     // progress: index grows by one per mutant taken
@@ -187,21 +189,30 @@ try {
       const lines = original.split("\n")
       lines[m.line - 1] = m.text
       writeFileSync(path, lines.join("\n"))
-      const result = await vitest(dir, m.file)
+      let result = await vitest(dir, m.file)
+      // a timeout or crash may come from a busy machine: try once more
+      if (result.kind === "unknown") result = await vitest(dir, m.file)
       writeFileSync(path, original)
-      if (result === "pass") survivors.push(m)
-      console.log(`${result === "pass" ? "SURVIVED" : "caught  "} ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
+      if (result.kind === "pass") survivors.push(m)
+      else if (result.kind === "caught") caught++
+      else unknown.push({ m, reason: result.reason })
+      const why = result.kind === "unknown" ? `  (${result.reason})` : ""
+      console.log(`${show(result)} ${m.file}:${m.line}  ${m.from}  =>  ${m.to}${why}`)
     }
   }
   const sanity = await vitest(worktrees[0]!, picked[0]!.file)
-  if (sanity !== "pass") {
-    console.error(`the tests for ${picked[0]!.file} do not pass on HEAD without mutants (${sanity}); fix that first`)
+  if (sanity.kind !== "pass") {
+    const why = sanity.kind === "unknown" ? sanity.reason : `failed: ${sanity.test}`
+    console.error(`the tests for ${picked[0]!.file} do not pass on HEAD without mutants (${why}); fix that first`)
     process.exitCode = 2
   } else {
     await Promise.all(worktrees.map(worker))
-    console.log(`\n${survivors.length} of ${picked.length} mutants survived`)
+    console.log(`\n${picked.length} mutants: ${caught} caught, ${survivors.length} survived, ${unknown.length} unknown (timed out or crashed twice)`)
+    if (survivors.length > 0) console.log("survived:")
     for (const m of survivors) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
-    process.exitCode = survivors.length > 0 ? 1 : 0
+    if (unknown.length > 0) console.log("unknown (run these again, or by hand):")
+    for (const { m, reason } of unknown) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}  (${reason})`)
+    process.exitCode = survivors.length > 0 || unknown.length > 0 ? 1 : 0
   }
 } finally {
   cleanup()
