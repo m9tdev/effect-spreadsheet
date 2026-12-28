@@ -36,7 +36,7 @@ export interface ParserOptions {
 }
 
 /**
- * What `CsvParser.feed` does with a piece of text: collect text until the
+ * What `CsvParser.push` does with a piece of text: collect text until the
  * delimiter is known, tokenize it, or nothing more (after the final piece,
  * or after an error, which every later call returns).
  */
@@ -46,9 +46,56 @@ type Phase =
   | { readonly _tag: "Done" }
   | { readonly _tag: "Failed"; readonly error: SpreadsheetError }
 
+/**
+ * A piece is parsed in steps: the first step of a read is at most 1 Ki
+ * characters and 128 rows, and each next one four times the last, up to
+ * 64 Ki characters (a whole 64 KiB slice of UTF-8) and 4096 rows. The rows
+ * of each step are handed on before the next step is parsed.
+ *
+ * Why: V8 decides whether a call site's objects (here the cells) are
+ * allocated straight in the old generation from a sample of them, the ones
+ * made before the code is optimized (the first few thousand cells of a
+ * read). If nearly all of the sample is still alive at the next GC, every
+ * later cell of the read goes to the old generation, where only full GCs
+ * free it. Parsing a whole first piece (a 64 KiB slice, or the 16 Ki
+ * characters sniffed for the delimiter) before handing on its rows keeps
+ * the whole sample alive, and a consumer that drops each row then reads up
+ * to twice as slowly, with several times the heap. Small first steps let
+ * those rows go early (the row bound matters for short rows, whose first
+ * Ki characters already hold hundreds of cells). The steps reach 64 Ki
+ * characters within the first 21 Ki characters of the input, so the first
+ * slice takes 4 steps and each later one a single step, unless its rows are
+ * short. Fewer, larger steps would let V8 tenure again; more of them cost
+ * consumers that yield before each chunk (such as toRecords) one yield
+ * each.
+ *
+ * Rows of a few characters are the other way round: a 64 KiB slice of
+ * them is tens of thousands of rows, all alive until the consumer takes
+ * the chunk, and they survive the young-generation GCs that run meanwhile,
+ * which copy them. Ending a step at 4096 rows lets them die young; rows
+ * longer than 16 characters (line break included) never reach it within a
+ * step.
+ */
+const FIRST_STEP_CHARS = 1024
+const FIRST_STEP_ROWS = 128
+const STEP_GROWTH = 4
+const STEP_CHARS = 64 * 1024
+const STEP_ROWS = 4096
+
 export class CsvParser {
   private phase: Phase
   private readonly options: ParserOptions
+  /**
+   * The piece being parsed (no copy: the text `push` was given) and where
+   * its next step starts; `backlogFinal` says it ends the input. Empty once
+   * the piece is all parsed.
+   */
+  private backlog = ""
+  private backlogAt = 0
+  private backlogFinal = false
+  /** Characters and rows the next step parses at most. */
+  private stepChars = FIRST_STEP_CHARS
+  private stepRows = FIRST_STEP_ROWS
 
   constructor(options: ParserOptions) {
     this.options = options
@@ -62,14 +109,35 @@ export class CsvParser {
     return this.phase._tag === "Failed" ? this.phase.error : undefined
   }
 
+  /** Whether part of the last piece pushed is still to be parsed, by `drain`. */
+  get backlogged(): boolean {
+    return this.backlogAt < this.backlog.length
+  }
+
   /**
-   * Feeds a piece of text; `final` marks the end of input. Succeeds with the
-   * rows completed by this piece, or fails with the error that stopped
-   * parsing. If the piece completed rows before the error, those rows come
-   * first; the error is then in `error` and is the failure of the next
-   * call. After the final piece, later calls give no rows.
+   * Feeds a whole piece of text: `push`, then `drain` until nothing is
+   * backlogged, with the rows of every step together.
    */
   feed(text: string, final: boolean): Result.Result<Array<Row>, SpreadsheetError> {
+    let out = this.push(text, final)
+    // progress: each drain parses at least one character of the backlog, or empties it
+    while (Result.isSuccess(out) && this.backlogged) {
+      const more = this.drain()
+      if (Result.isFailure(more)) return out.success.length === 0 ? more : out
+      out = Result.succeed(out.success.length === 0 ? more.success : out.success.concat(more.success))
+    }
+    return out
+  }
+
+  /**
+   * Pushes a piece of text (only when nothing is backlogged) and parses its
+   * first step; `final` marks the end of input. Succeeds with the rows
+   * completed by that step, or fails with the error that stopped parsing.
+   * If the step completed rows before the error, those rows come first; the
+   * error is then in `error` and is the failure of the next call. After the
+   * final piece is all parsed, later calls give no rows.
+   */
+  push(text: string, final: boolean): Result.Result<Array<Row>, SpreadsheetError> {
     const phase = this.phase
     switch (phase._tag) {
       case "Failed":
@@ -86,17 +154,49 @@ export class CsvParser {
         }
         const tokenizer = this.sniff(pending, final && pending.length <= SNIFF_CHARS)
         this.phase = { _tag: "Parsing", tokenizer }
-        return this.step(tokenizer, tokenizer.parse(pending, tokenizer.start), final)
+        return this.parseFrom(tokenizer, pending, tokenizer.start, final)
       }
       case "Parsing":
-        return this.step(phase.tokenizer, phase.tokenizer.parse(text, 0), final)
+        return this.parseFrom(phase.tokenizer, text, 0, final)
       default:
         return absurd(phase)
     }
   }
 
+  /** Parses the next step of the backlog, with the result `push` gives for a step. */
+  drain(): Result.Result<Array<Row>, SpreadsheetError> {
+    const phase = this.phase
+    // nothing backlogged (only Parsing has a backlog): like pushing nothing
+    if (phase._tag !== "Parsing") return this.push("", false)
+    return this.nextStep(phase.tokenizer)
+  }
+
+  private parseFrom(tokenizer: Tokenizer, text: string, from: number, final: boolean): Result.Result<Array<Row>, SpreadsheetError> {
+    this.backlog = text
+    this.backlogAt = from
+    this.backlogFinal = final
+    return this.nextStep(tokenizer)
+  }
+
+  /** Parses the backlog's next step (an empty piece is one step). */
+  private nextStep(tokenizer: Tokenizer): Result.Result<Array<Row>, SpreadsheetError> {
+    const text = this.backlog
+    const from = this.backlogAt
+    const to = Math.min(text.length, from + this.stepChars)
+    // where the step stopped: `to`, or after its last row (so past `from`)
+    const at = tokenizer.parse(text, from, to, this.stepRows)
+    this.stepChars = Math.min(STEP_CHARS, STEP_GROWTH * this.stepChars)
+    this.stepRows = Math.min(STEP_ROWS, STEP_GROWTH * this.stepRows)
+    const parsed = tokenizer.failure
+    const last = at === text.length
+    // the piece is done once all parsed, or stopped by an error
+    if (last || parsed !== undefined) this.backlog = ""
+    else this.backlogAt = at
+    return this.step(tokenizer, parsed, last && this.backlogFinal)
+  }
+
   /**
-   * After a piece was tokenized (`parsed`: the error that stopped it, if
+   * After a step was tokenized (`parsed`: the error that stopped it, if
    * any): ends the input on `final`, takes the completed rows and moves to
    * Done or Failed. The tokenizer is not used again after an error.
    */
@@ -156,6 +256,10 @@ class Tokenizer implements FieldSink, LexState {
   private out: Array<Row> = []
   /** The error that stopped the current piece. */
   private error: SpreadsheetError | undefined = undefined
+  /** Rows the current step takes at most. */
+  private stepRows = Infinity
+  /** Where the current step stopped: its end, or after the row that ended it. */
+  private stoppedAt = 0
 
   private readonly options: ParserOptions
 
@@ -214,7 +318,7 @@ class Tokenizer implements FieldSink, LexState {
     return true
   }
 
-  endRecord(): boolean {
+  endRecord(_started: boolean, at: number): boolean {
     const index = this.rowIndex
     const maxRows = this.options.limits.maxRows
     if (index >= maxRows) {
@@ -224,7 +328,10 @@ class Tokenizer implements FieldSink, LexState {
     this.rowIndex = index + 1
     this.cells = []
     this.column = 0
-    return true
+    // false ends the step (not an error): its rows go on first
+    if (this.out.length < this.stepRows) return true
+    this.stoppedAt = at
+    return false
   }
 
   afterQuote(at: number): boolean {
@@ -239,14 +346,26 @@ class Tokenizer implements FieldSink, LexState {
       : true
   }
 
-  /**
-   * Tokenizes a piece from `from` (the first piece starts after `start`);
-   * stops at the first error and returns it.
-   */
-  parse(s: string, from: number): SpreadsheetError | undefined {
-    lexFields(s, from, this, this.ends, this)
-    this.consumed += s.length
+  /** The error that stopped tokenizing, if any. */
+  get failure(): SpreadsheetError | undefined {
     return this.error
+  }
+
+  /**
+   * Tokenizes a piece from `from` to `to` (the first piece starts after
+   * `start`); a piece may take several calls, each going on where the last
+   * stopped. Returns where it stopped: `to`, or after `rows` rows. After an
+   * error (then in `failure`) it returns `to`; the tokenizer is not used
+   * again.
+   */
+  parse(s: string, from: number, to: number, rows: number): number {
+    this.stepRows = rows
+    this.stoppedAt = to
+    lexFields(s, from, this, this.ends, this, to)
+    const at = this.stoppedAt
+    // error offsets count from the piece's start until it is all tokenized
+    if (at === s.length) this.consumed += s.length
+    return at
   }
 
   /** End of input: ends the last record, if one has started. Returns the error, if any. */
@@ -259,7 +378,8 @@ class Tokenizer implements FieldSink, LexState {
       })
     }
     if (!this.recordStarted) return undefined
-    return this.endField("", 0, 0) && this.endRecord() ? undefined : this.error
+    // endRecord's false may only end a step: the error, if any, says
+    return this.endField("", 0, 0) && this.endRecord(true, 0) ? undefined : this.error
   }
 }
 

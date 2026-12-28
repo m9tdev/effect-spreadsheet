@@ -44,7 +44,7 @@ class Recorder implements FieldSink {
     return this.go()
   }
 
-  endRecord(started: boolean): boolean {
+  endRecord(started: boolean, _at?: number): boolean {
     const last = this.events[this.events.length - 1]
     assert.isTrue(last !== undefined && last[0] === "field" && (last[2] === "\n" || last[2] === "\r"))
     this.events.push(["record", last![2] as string, started])
@@ -220,6 +220,66 @@ describe("csv lexer", () => {
           assert.deepStrictEqual(lex(pieces, [",", ";"]), lex([text], [",", ";"]))
         }
       ),
+      { numRuns: 2000 }
+    )
+  })
+
+  it("lexing one string in steps up to `to` gives the same fields, records and state as lexing it whole", () => {
+    // a step may end inside a quoted field whose closing quote comes later
+    const alphabet = fc.constantFrom("a", "é", "😀", ",", '"', '"', '""', "\r", "\n", "\r\n")
+    fc.assert(
+      fc.property(
+        fc.array(alphabet, { maxLength: 60 }).map((xs) => xs.join("")),
+        fc.array(fc.nat(), { maxLength: 8 }),
+        (text, cuts) => {
+          const points = [...new Set(cuts.map((c) => c % (text.length + 1)))].sort((a, b) => a - b)
+          const state = lexState()
+          const sink = new Recorder()
+          const ends = fieldEnds([0x2C])
+          let at = 0
+          // progress: one step end per iteration
+          for (const to of [...points, text.length]) {
+            lexFields(text, at, state, ends, sink, to)
+            at = to
+          }
+          assert.deepStrictEqual({ events: sink.events, state, open: sink.field }, lex([text]))
+        }
+      ),
+      { numRuns: 2000 }
+    )
+  })
+
+  it("a sink that stops at every record: lexing again from where it stopped gives the same fields, records and state", () => {
+    // the lexer stops right after the line break (a whole CRLF when both are in the piece)
+    class Pausing extends Recorder {
+      next = 0
+      override endRecord(started: boolean, at: number): boolean {
+        super.endRecord(started)
+        this.next = at
+        return false
+      }
+    }
+    const alphabet = fc.constantFrom("a", "é", ",", '"', '""', "\r", "\n", "\r\n")
+    fc.assert(
+      fc.property(fc.array(alphabet, { maxLength: 60 }).map((xs) => xs.join("")), (text) => {
+        const state = lexState()
+        const sink = new Pausing()
+        const ends = fieldEnds([0x2C])
+        let at = 0
+        let calls = 0
+        // progress: each call ends a record (and moves past it) or lexes to the end
+        while (at < text.length) {
+          // a call that ends no record lexes to the end
+          sink.next = text.length
+          lexFields(text, at, state, ends, sink)
+          const next = sink.next
+          assert.isAbove(next, at)
+          at = next
+          calls++
+        }
+        assert.deepStrictEqual({ events: sink.events, state, open: sink.field }, lex([text]))
+        assert.isAtLeast(calls, sink.events.filter((e) => e[0] === "record").length)
+      }),
       { numRuns: 2000 }
     )
   })

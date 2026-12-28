@@ -35,7 +35,9 @@ const limitInput = <E, R>(input: Stream.Stream<Uint8Array, E, R>, maxInputBytes:
 /**
  * Parses a byte stream into rows, with checked options and the limits in
  * effect. The input is read in slices of at most 64 KiB, each decoded and
- * parsed after a yield to the event loop.
+ * parsed after a yield to the event loop. The first slices are parsed in
+ * steps (see `CsvParser`), each step's rows going on in their own pull,
+ * without a yield between the steps of a slice.
  */
 export const rowsFromByteStream = <E, R>(
   input: Stream.Stream<Uint8Array, E, R>,
@@ -55,23 +57,29 @@ export const rowsFromByteStream = <E, R>(
       const pullUpstream = Pull.catchDone(upstream, () => Effect.undefined)
 
       const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, E | SpreadsheetError> = Effect.gen(function*() {
-        // progress: each iteration pulls one slice (consumed) or finishes.
-        // After `finished` the pull ends.
+        // progress: each iteration parses one step of the backlog (it
+        // shrinks), pulls one slice (consumed) or finishes. After
+        // `finished`, once the backlog is parsed, the pull ends.
         while (true) {
           // rows completed before a parse error came out on the last pull;
           // the error comes now, before any more input is read or decoded
           if (parser.error !== undefined) return yield* Effect.fail(parser.error)
-          if (finished) return yield* Cause.done()
           let rows: Result.Result<Array<Row>, SpreadsheetError>
-          const next = yield* pullUpstream
-          if (next !== undefined) {
-            let text = ""
-            // progress: one slice per iteration (one per pull, as `sliced` emits them)
-            for (const slice of next) text += Result.merge(decoder.push(slice))
-            rows = parser.feed(text, false)
+          if (parser.backlogged) {
+            rows = parser.drain()
+          } else if (finished) {
+            return yield* Cause.done()
           } else {
-            finished = true
-            rows = parser.feed(Result.merge(decoder.end()), true)
+            const next = yield* pullUpstream
+            if (next !== undefined) {
+              let text = ""
+              // progress: one slice per iteration (one per pull, as `sliced` emits them)
+              for (const slice of next) text += Result.merge(decoder.push(slice))
+              rows = parser.push(text, false)
+            } else {
+              finished = true
+              rows = parser.push(Result.merge(decoder.end()), true)
+            }
           }
           if (Result.isFailure(rows)) return yield* Effect.fail(rows.failure)
           if (rows.success.length > 0) return rows.success as unknown as Arr.NonEmptyReadonlyArray<Row>

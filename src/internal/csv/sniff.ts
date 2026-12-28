@@ -61,7 +61,7 @@ class CandidateCounts implements FieldSink {
     return true
   }
 
-  endRecord(started: boolean): boolean {
+  endRecord(started: boolean, _at: number): boolean {
     if (started) this.lines++
     return this.lines < MAX_LINES
   }
