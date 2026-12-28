@@ -62,10 +62,29 @@ import type { Globals } from "./globals.ts"
 export const BATCH_RECORDS = 4096
 /**
  * Cells per turn, read or emitted: a turn ends once it passes this (one
- * MULBLANK holds up to 4 109 cells), and so does a chunk of rows (a row
- * holds at most `maxColumns` cells, see `compact`).
+ * MULBLANK holds up to 4 109 cells).
  */
 export const BATCH_CELLS = 65_536
+/**
+ * The cells of a chunk of rows, one more per row: the rows read so far go
+ * out once they hold `FIRST_CHUNK_CELLS`, then twice as many each chunk,
+ * up to `CHUNK_CELLS` (a chunk passes it by at most a row, which holds at
+ * most `maxColumns` cells, see `compact`). A chunk goes out within the
+ * turn, without a yield to the event loop, so a turn's budget still bounds
+ * the work between yields.
+ *
+ * Small chunks keep few cells alive at a time for a consumer that drops
+ * each row, and the first ones matter most. V8 decides whether to allocate
+ * the objects of one call site (the cell literals of `Cell.number` and
+ * `Cell.date`) straight in the old generation from a sample: those made
+ * while the code is still cold, here the first few thousand cells of a
+ * read. If nearly all of the sample is still alive at the next garbage
+ * collection, every later cell of the read goes to the old generation,
+ * where only full collections free it. A whole turn's rows (up to 65 536
+ * cells) held until the turn ends often kept the whole sample alive.
+ */
+const CHUNK_CELLS = 1024
+const FIRST_CHUNK_CELLS = 64
 /** What a record costs in a turn, against a cell's 1: a turn holds `BATCH_RECORDS` records or `BATCH_CELLS` cells. */
 const RECORD_COST = BATCH_CELLS / BATCH_RECORDS
 /**
@@ -345,6 +364,10 @@ class SheetIndex {
 interface Tally {
   steps: number
   rows: Array<Row>
+  /** The cells of `rows`, and one per row (see `CHUNK_CELLS`). */
+  cells: number
+  /** How many cells make the next chunk (see `CHUNK_CELLS`). */
+  chunk: number
 }
 
 /** The index pass's outcome: the index, and the first failure in stream order with where it stands. */
@@ -569,9 +592,9 @@ function* indexRecords(context: SheetContext, reader: SubstreamReader, turn: Tur
  * The rows (see the module's comment): each row of the index in row order,
  * its records decoded into its cells, until a row wasn't complete before
  * the index pass's failure (then the failure). Rows go out through
- * `tally.rows`, in chunks of at most `BATCH_RECORDS` rows, one at the end of
- * each turn. A turn ends at a row's end once its budget is spent, or
- * within a row once it is `ROW_SLACK` past it.
+ * `tally.rows`, in chunks of about `tally.chunk` cells (see `CHUNK_CELLS`),
+ * and at the end of each turn. A turn ends at a row's end once its budget
+ * is spent, or within a row once it is `ROW_SLACK` past it.
  */
 function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: Tally): Generator<void, SpreadsheetError | undefined, void> {
   const { stream, globals, part, limits } = context
@@ -757,9 +780,10 @@ function* emitRows(context: SheetContext, indexed: Indexed, turn: Turn, tally: T
       const index_ = index.row[slot]!
       if (index_ >= maxRows) return new LimitExceeded({ limit: "maxRows", max: maxRows, actual: index_ + 1 })
       tally.rows.push({ index: index_, hidden: (flags & HIDDEN) !== 0, cells })
+      tally.cells += cells.length + 1
     }
     tally.steps += 1 + sorting
-    if (turn.spend(1 + sorting) || tally.rows.length >= BATCH_RECORDS) yield
+    if (turn.spend(1 + sorting) || tally.cells >= tally.chunk) yield
   }
   return failure
 }
@@ -776,12 +800,15 @@ function* rowsWalk(context: SheetContext, turn: Turn, tally: Tally): Generator<v
 /**
  * The rows of a worksheet substream (see the module's comment), in turns of
  * at most `BATCH_RECORDS` records or about `BATCH_CELLS` cells, with a
- * yield to the event loop before each. Re-runnable.
+ * yield to the event loop before each. The rows of a turn go out in
+ * chunks (see `CHUNK_CELLS`), each in its own pull. Re-runnable.
  */
 export const sheetRows = (context: SheetContext): Stream.Stream<Row, SpreadsheetError> =>
   Stream.fromPull(Effect.map(WorkMeter, (meter) => {
     const turn = new Turn(BATCH_CELLS)
-    const tally: Tally = { steps: 0, rows: [] }
+    // spent, so the first pull yields before the walk starts
+    turn.left = 0
+    const tally: Tally = { steps: 0, rows: [], cells: 0, chunk: FIRST_CHUNK_CELLS }
     const walk = rowsWalk(context, turn, tally)
     /** Hands the steps of the last turn to the meter. */
     const report = Effect.sync(() => {
@@ -791,20 +818,25 @@ export const sheetRows = (context: SheetContext): Stream.Stream<Row, Spreadsheet
     /** The walk's end: running (null), done (undefined) or its failure. */
     let ended: SpreadsheetError | undefined | null = null
     const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, SpreadsheetError> = Effect.gen(function*() {
-      // progress: each iteration runs the walk for one turn (each turn
-      // advances it), or hands out rows, or ends the stream
+      // progress: each iteration runs the walk for a turn or part of one
+      // (each advances it), or hands out rows, or ends the stream
       while (true) {
         yield* report
-        yield* yieldNow
-        if (ended === null) {
+        // a walk that stopped to hand out a chunk goes on in the same turn
+        if (turn.left <= 0) {
+          yield* yieldNow
           turn.left = turn.size
+        }
+        if (ended === null) {
           const step = walk.next()
           if (step.done === true) ended = step.value
         }
-        // the rows of the turn go out first, also those before a failure
+        // the rows read go out first, also those before a failure
         if (tally.rows.length > 0) {
           const rows = tally.rows as unknown as Arr.NonEmptyReadonlyArray<Row>
           tally.rows = []
+          tally.cells = 0
+          tally.chunk = Math.min(CHUNK_CELLS, 2 * tally.chunk)
           return rows
         }
         if (ended === undefined) return yield* Cause.done()

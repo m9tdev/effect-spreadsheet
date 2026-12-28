@@ -80,8 +80,8 @@ describe("xls: 65 536 rows", () => {
     expect(rows).toBe(ROWS)
     expect(hidden).toBe(Math.floor(ROWS / 10))
     expect(cells).toBe(4 * ROWS)
-    // a chunk of rows has at most BATCH_RECORDS rows (and the turn that
-    // takes it may follow one that took the previous chunk's last rows)
+    // a turn's budget holds at most BATCH_RECORDS records, and each row
+    // here has five
     expect(run.maxPerTurn).toBeLessThanOrEqual(2 * BATCH_RECORDS)
     expect(run.yields).toBeGreaterThanOrEqual((5 * ROWS) / BATCH_RECORDS / 2)
     expect((await Effect.runPromise(Workbook.sheetDetails(wb, 0))).merges).toEqual([])
