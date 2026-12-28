@@ -147,14 +147,18 @@ const TYPE = fc.oneof({ weight: 3, arbitrary: pick("s", "n", "b", "e", "d", "str
 const QUOTE = fc.oneof({ weight: 5, arbitrary: fc.constant("\"") }, { weight: 1, arbitrary: fc.constant("'") })
 const attr = (name: string, value: fc.Arbitrary<string>) =>
   fc.tuple(SPACE, QUOTE, value, fc.oneof({ weight: 6, arbitrary: fc.constant("") }, { weight: 1, arbitrary: fc.constant(" ") })).map(([space, q, v, gap]) => `${space}${name}${gap}=${q}${v}${q}`)
-const ODD_ATTRIBUTE = pick(" cm=\"1\"", " vm=\"1\"", " xmlns:x=\"urn:a\"", " r", " =\"1\"", " 1r=\"A1\"", "/", " a&b=\"1\"", " r=\"A1\"", " s=\"1\"", " t=\"s\"", "r=\"A1\"")
-/** A noisy cell's attributes, in row `row`: `r` (mostly its own row's), `s` and `t`, in any order, and maybe an odd one. */
+const ODD_ATTRIBUTE = pick(
+  " cm=\"1\"", " vm=\"1\"", " xmlns:x=\"urn:a\"", " r", " =\"1\"", " 1r=\"A1\"", "/", " a&b=\"1\"", " r=\"A1\"", " s=\"1\"", " t=\"s\"", "r=\"A1\"",
+  " ph=\"1\"", " x14ac:dyDescent=\"0.25\"", " cm='1'", " cm=\"&amp;\"", " vm=\"x>y\"", " a:b:c=\"1\"", " ref=\"A1\"", " ss=\"1\"", " te=\"s\"", " cm=\"\"",
+  " cm =\"1\"", " xmlns=\"urn:a\""
+)
+/** A noisy cell's attributes, in row `row`: `r` (mostly its own row's), `s` and `t`, in any order, and maybe one or two odd ones. */
 const noisyAttributes = (row: number) =>
   fc.tuple(
     fc.option(attr("r", fc.oneof({ weight: 4, arbitrary: COLUMN.map((c) => `${c}${row}`) }, { weight: 1, arbitrary: ODD_REF })), { freq: 4, nil: undefined }),
     fc.option(attr("s", STYLE), { freq: 2, nil: undefined }),
     fc.option(attr("t", TYPE), { freq: 2, nil: undefined }),
-    fc.option(ODD_ATTRIBUTE, { freq: 2, nil: undefined })
+    fc.option(fc.array(ODD_ATTRIBUTE, { minLength: 1, maxLength: 2 }).map((odd) => odd.join("")), { freq: 2, nil: undefined })
   ).chain((list) => {
     const present = list.filter((a): a is string => a !== undefined)
     return fc.shuffledSubarray(present, { minLength: present.length })
