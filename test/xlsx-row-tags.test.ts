@@ -137,6 +137,18 @@ describe("xlsx row tags", () => {
     expect(after.rows.slice(0, 7).map((row) => [row.index, row.hidden])).toEqual([[0, false], [1, false], [29, false], [30, true], [31, true], [40, true], [41, false]])
   })
 
+  it("matches a row tag only against what a kept tag holds, not what two tags held", () => {
+    // three shapes, so a kept tag is replaced; row 4's tag is followed by
+    // text, a real cell and text that spell the replaced tag's rest
+    const xml = sheet(
+      `<row r="1"><c r="A1"><v>1</v></c></row><row r="2" hidden="1"><c r="A2"><v>2</v></c></row>` +
+        `<row r="3" a="<c><v>5</v></c>"><c r="A3"><v>3</v></c></row><row r="4">" a="<c><v>5</v></c>"></row>`
+    )
+    const { rows, error } = same([xml])
+    expect(error).toBeUndefined()
+    expect(rows[3]!.cells).toEqual([{ _tag: "Number", column: 0, value: 5 }])
+  })
+
   it("leaves every other row tag to the tokenizer, which gives the same rows or error", () => {
     const left = [
       `<row r='1'>`,
