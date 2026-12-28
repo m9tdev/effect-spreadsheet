@@ -23,6 +23,9 @@ importers:
       fast-check:
         specifier: ^4.10.2
         version: 4.10.2
+      rolldown:
+        specifier: 1.2.15
+        version: 1.2.15
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
