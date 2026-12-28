@@ -36,6 +36,14 @@ describe("classify", () => {
     expect(classify({ exitCode: 1, timedOut: false, report: failedTest(fuzzHang) }).kind).toBe("unknown")
   })
 
+  it("counts a failed test as caught when one of its messages is not about timing", () => {
+    expect(classify({ exitCode: 1, timedOut: false, report: failedTest(assertion, "Error: Hook timed out in 60000ms.") }).kind).toBe("caught")
+  })
+
+  it("counts an assertion that only mentions a timeout as caught", () => {
+    expect(classify({ exitCode: 1, timedOut: false, report: failedTest("AssertionError: expected 'the read timed out' to be 'ok'") }).kind).toBe("caught")
+  })
+
   it("counts a failed test without a message as caught", () => {
     expect(classify({ exitCode: 1, timedOut: false, report: failedTest() }).kind).toBe("caught")
   })

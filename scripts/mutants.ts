@@ -207,7 +207,7 @@ try {
     process.exitCode = 2
   } else {
     await Promise.all(worktrees.map(worker))
-    console.log(`\n${picked.length} mutants: ${caught} caught, ${survivors.length} survived, ${unknown.length} unknown (timed out or crashed twice)`)
+    console.log(`\n${picked.length} mutants: ${caught} caught, ${survivors.length} survived, ${unknown.length} unknown (no real test failure in 2 runs: a timeout, crash or load error)`)
     if (survivors.length > 0) console.log("survived:")
     for (const m of survivors) console.log(`  ${m.file}:${m.line}  ${m.from}  =>  ${m.to}`)
     if (unknown.length > 0) console.log("unknown (run these again, or by hand):")
