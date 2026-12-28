@@ -80,6 +80,24 @@ describe("csv properties", () => {
     )
   })
 
+  it("matches the reference over several 64 KiB pieces, also where the parser searches for field ends", async () => {
+    // Pieces after the first are lexed by searching when the cells before
+    // were long, so each text is long and mostly long cells, in any mix.
+    const long = "abcdefghijklmnopqrstuvwxyz"
+    const part = fc.constantFrom(long, long, long, long, "1234567", "a", "é", ",", ",", ";", '"', '""', "\r", "\n", "\r\n")
+    const text = fc.array(part, { minLength: 1, maxLength: 400 }).map((parts) => {
+      const unit = parts.join("")
+      return unit.repeat(Math.ceil((200 * 1024) / Math.max(1, unit.length)))
+    })
+    await fc.assert(
+      fc.asyncProperty(text, async (text) => {
+        const ours = await csvAoa(text, { delimiter: ",", limits: { maxColumns: Infinity } })
+        expect(dense(ours)).toEqual(reference(text, ","))
+      }),
+      { numRuns: 25 }
+    )
+  })
+
   it("maxCellsPerSheet counts exactly the emitted cells", async () => {
     await fc.assert(
       fc.asyncProperty(csvText, async (text) => {
