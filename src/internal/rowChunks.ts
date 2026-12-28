@@ -30,10 +30,23 @@ import { yieldNow, yieldsTaken } from "./yield.ts"
 
 /**
  * Most cells in one chunk of rows, a row counting at least 1 (so that runs
- * of empty rows are bounded too). A row with more cells than this comes
- * out alone, in a chunk of its own.
+ * of empty rows are bounded too), until the consumer's cost is measured. A
+ * row with more cells than this comes out alone, in a chunk of its own.
  */
 export const CHUNK_CELLS = 1024
+
+/**
+ * Most cells in one chunk once the consumer's operations per cell are
+ * measured and leave room for more within Effect's budget (see `FILL`). A
+ * consumer that runs no Effect per cell, such as one that drains the rows
+ * or runs an Effect per row of several cells, then takes the rows a reader
+ * completed in one 64 KiB slice (about 3 000 to 12 000 cells in real
+ * files) as one chunk, with one yield per slice, as where rows are not cut.
+ * The readers' own yields, at most 64 KiB of input apart, bound the work of
+ * one turn; this bound only keeps a slice of tiny cells from coming out in
+ * one piece of tens of thousands.
+ */
+export const MAX_CELLS = 16384
 
 /**
  * Whether rows are cut for a runtime: where it has no `setImmediate`, so
@@ -81,7 +94,8 @@ export const PROBE_CELLS = 32
 
 /**
  * The rows of `rows`, in the same order, in chunks of at most `maxCells`
- * cells (or one row, if it has more); `rows` itself where `cut` is false
+ * cells (or one row, if it has more), up to `grownCells` once the consumer's
+ * cost is measured; `rows` itself where `cut` is false
  * (by default: where the runtime has `setImmediate`). An upstream chunk within the bound
  * is passed on as it is; a bigger one is cut, and each piece after the
  * first is pulled after a yield. An upstream chunk is only pulled once the
@@ -92,7 +106,8 @@ export const boundedRows = <E, R>(
   rows: Stream.Stream<Row, E, R>,
   maxCells: number = CHUNK_CELLS,
   cut: boolean = CUTS_ROWS,
-  probeCells: number = PROBE_CELLS
+  probeCells: number = PROBE_CELLS,
+  grownCells: number = MAX_CELLS
 ): Stream.Stream<Row, E, R> =>
   !cut ? rows : Stream.transformPull(rows, (upstream) =>
     Effect.sync(() => {
@@ -117,11 +132,24 @@ export const boundedRows = <E, R>(
       let handedAt = -1
       let handedYields = -1
       let handedCells = 0
+      let handedRows = 0
       let handedProbe = false
-      /** The consumer's operations per cell, as measured (0: none yet). */
+      /**
+       * The consumer's operations per cell, as measured (0: none yet), on a
+       * piece of `width` cells per row.
+       */
       let perCell = 0
+      let width = 1
       /** Whether the next piece cut is a probe. */
       let probe = true
+      /**
+       * A measure far below the estimate, on a piece of `lowWidth` cells per
+       * row, that the next probe confirms or not (0: none). Each piece has a
+       * few operations of its own, so a probe reads more per cell than a
+       * whole piece.
+       */
+      let low = 0
+      let lowWidth = 1
       /** Notes what the consumer spent on the last piece; first thing in a pull. */
       const measure = (fiber: Fiber.Fiber<unknown, unknown>, budget: number) => {
         if (handedAt < 0) return
@@ -133,14 +161,37 @@ export const boundedRows = <E, R>(
         if (now < from) {
           // the fiber yielded on its own meanwhile: the consumer passed the budget on that piece
           probe = true
+          low = 0
           return
         }
         const measured = (now - from) / handedCells
-        if (handedProbe || perCell === 0 || measured >= 0.6 * perCell) perCell = measured
-        // far below the estimate: either the consumer got cheaper, or a yield of the fiber's own hid part of
+        // a probe after a low measure: a yield of the fiber's own hidden in that piece would mean that it cost
+        // at least the whole budget, more than 4/3 of the estimate it was cut to, and the probe would read
+        // about that much too; a probe that reads less confirms the low measure
+        if (handedProbe && low > 0 && measured < 1.25 * perCell) {
+          perCell = low
+          width = lowWidth
+        } else if (handedProbe || perCell === 0 || measured >= 0.6 * perCell) {
+          perCell = measured
+          width = handedCells / handedRows
+        } // far below the estimate: either the consumer got cheaper, or a yield of the fiber's own hid part of
         // its count; a probe tells, where twice the estimate would cut pieces
-        else if (2 * perCell * maxCells > budget * FILL - PULL_OPS) probe = true
+        else if (2 * perCell * grownCells > budget * FILL - PULL_OPS) {
+          probe = true
+          low = measured
+          lowWidth = handedCells / handedRows
+          return
+        }
+        low = 0
       }
+      /**
+       * Whether the budget is big enough to share (else an application's
+       * choice to yield every few operations: the pieces then follow
+       * `maxCells` alone, without probes), and whether it is shared at a
+       * measured cost.
+       */
+      const shares = (budget: number): boolean => budget * FILL >= 2 * PULL_OPS
+      const measured = (budget: number): boolean => perCell > 0 && shares(budget)
       /**
        * The most cells the next piece may hold, from a fiber count of `ops`
        * (0 if not even one fits). Under a budget too small to share (an
@@ -148,16 +199,32 @@ export const boundedRows = <E, R>(
        * the bound allows, as before.
        */
       const room = (ops: number, budget: number): number =>
-        perCell === 0 || budget * FILL < 2 * PULL_OPS ? maxCells : Math.min(maxCells, Math.floor((budget * FILL - PULL_OPS - ops) / perCell))
-      /** The next piece of `pending`, from `at`: as many rows as fit in `limit` cells, at least one. */
-      const cutAt = (limit: number): Arr.NonEmptyReadonlyArray<Row> => {
+        !measured(budget) ? maxCells : Math.min(grownCells, Math.floor((budget * FILL - PULL_OPS - ops) / perCell))
+      /**
+       * The most cells handed out between two yields: `grownCells` once the
+       * consumer's cost is measured (`room` then bounds them by it), else
+       * `maxCells`.
+       */
+      const bound = (budget: number): number => measured(budget) ? grownCells : maxCells
+      /** The cells each row counts at least in a piece (see `cutAt`). */
+      const rowCells = (budget: number): number => measured(budget) ? width : 1
+      /** Whether `row` fits in `limit` cells. */
+      const fits = (row: Row, limit: number, budget: number): boolean => Math.max(cost(row), rowCells(budget)) <= limit
+      /**
+       * The next piece of `pending`, from `at`: as many rows as fit in `limit`
+       * cells, at least one, each row counting at least `rowCells` cells. A
+       * consumer measured on rows of `width` cells may spend its operations
+       * per row rather than per cell, and then costs more per cell on
+       * narrower rows: so its rows count `width` cells each.
+       */
+      const cutAt = (limit: number, rowCells: number): Arr.NonEmptyReadonlyArray<Row> => {
         const start = at
         cells = cost(pending[at]!)
         at++
         // progress: at grows by one per iteration, up to pending.length
         while (at < pending.length) {
           const next = cost(pending[at]!)
-          if (cells + next > limit) break
+          if (Math.max(cells + next, rowCells * (at + 1 - start)) > limit) break
           cells += next
           at++
         }
@@ -165,10 +232,10 @@ export const boundedRows = <E, R>(
         return pending.slice(start, at) as unknown as Arr.NonEmptyReadonlyArray<Row>
       }
       /** The next piece within `limit` cells, a probe if one is due. */
-      const cut = (limit: number): Arr.NonEmptyReadonlyArray<Row> => {
-        handedProbe = probe && limit > probeCells
+      const cut = (limit: number, budget: number): Arr.NonEmptyReadonlyArray<Row> => {
+        handedProbe = probe && limit > probeCells && shares(budget)
         if (handedProbe) probe = false
-        return cutAt(handedProbe ? probeCells : limit)
+        return cutAt(handedProbe ? probeCells : limit, rowCells(budget))
       }
       /** Hands `piece` out, counting its cells since the last yield. */
       const handOut = (fiber: Fiber.Fiber<unknown, unknown>, piece: Arr.NonEmptyReadonlyArray<Row>): Arr.NonEmptyReadonlyArray<Row> => {
@@ -177,12 +244,13 @@ export const boundedRows = <E, R>(
         handedAt = fiber.currentOpCount
         handedYields = seen
         handedCells = cells
+        handedRows = piece.length
         return piece
       }
       /** A piece after a yield. */
       const next = Effect.withFiber((fiber) => {
         const budget = fiber.getRef(Scheduler.MaxOpsBeforeYield)
-        return Effect.succeed(handOut(fiber, cut(Math.max(1, room(fiber.currentOpCount, budget)))))
+        return Effect.succeed(handOut(fiber, cut(Math.max(1, room(fiber.currentOpCount, budget)), budget)))
       })
       const pull: Pull.Pull<Arr.NonEmptyReadonlyArray<Row>, E> = Effect.withFiber((fiber) => {
         const budget = fiber.getRef(Scheduler.MaxOpsBeforeYield)
@@ -190,8 +258,9 @@ export const boundedRows = <E, R>(
         if (at < pending.length) {
           // the rest of a cut upstream chunk: right on if it was a probe and the turn has room, else after a yield
           const left = room(fiber.currentOpCount, budget)
-          return handedProbe && yieldsTaken() === seen && since < maxCells && left >= cost(pending[at]!)
-            ? Effect.succeed(handOut(fiber, cut(Math.min(left, maxCells - since))))
+          const most = bound(budget)
+          return handedProbe && yieldsTaken() === seen && since < most && fits(pending[at]!, left, budget)
+            ? Effect.succeed(handOut(fiber, cut(Math.min(left, most - since), budget)))
             : Effect.andThen(yieldNow, next)
         }
         return Effect.flatMap(upstream, (chunk) => {
@@ -199,10 +268,10 @@ export const boundedRows = <E, R>(
           at = 0
           const left = room(fiber.currentOpCount, budget)
           // the turn's budget has no room for the first row: yield first
-          if (left < cost(pending[0]!)) return Effect.andThen(yieldNow, next)
-          const piece = cut(left)
+          if (!fits(pending[0]!, left, budget)) return Effect.andThen(yieldNow, next)
+          const piece = cut(left, budget)
           // pieces of earlier upstream chunks, handed out since the last yield, and this one exceed the bound
-          return yieldsTaken() === seen && since + cells > maxCells
+          return yieldsTaken() === seen && since + cells > bound(budget)
             ? Effect.map(yieldNow, () => handOut(fiber, piece))
             : Effect.succeed(handOut(fiber, piece))
         })

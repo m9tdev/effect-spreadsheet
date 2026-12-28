@@ -3,7 +3,7 @@ import { Cause, Effect, Stream } from "effect"
 import * as Scheduler from "effect/Scheduler"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Csv from "../src/csv/index.ts"
-import { boundedRows, CHUNK_CELLS, cutsRowsFor, PROBE_CELLS } from "../src/internal/rowChunks.ts"
+import { boundedRows, CHUNK_CELLS, cutsRowsFor, MAX_CELLS, PROBE_CELLS } from "../src/internal/rowChunks.ts"
 import type { Row } from "../src/Workbook.ts"
 import { yieldNow, yieldsTaken } from "../src/internal/yield.ts"
 import { counter, metered } from "./helpers/meter.ts"
@@ -18,13 +18,39 @@ const row = (index: number, cells: number): Row => ({
 /** What a row costs in a chunk: its cells, at least 1. */
 const cost = (r: Row) => Math.max(1, r.cells.length)
 
-/** The chunks of `stream` as they come out, and the yields to the event loop taken while it ran. */
-const chunksOf = (stream: Stream.Stream<Row>) =>
+/**
+ * The chunks of `stream` as they come out, and the yields to the event loop
+ * taken while it ran. With `fixed`, under a budget too small to share, where
+ * the pieces only follow the bound in cells (see the tests of the
+ * consumer's budget below).
+ */
+const chunksOf = (stream: Stream.Stream<Row>, fixed = false) =>
   Effect.runPromise(Effect.gen(function*() {
     const meter = counter("bytes")
-    const chunks = yield* metered(meter, Stream.runCollect(Stream.chunks(stream)))
+    const collect = Stream.runCollect(Stream.chunks(stream))
+    const chunks = yield* metered(meter, fixed ? Effect.provideService(collect, Scheduler.MaxOpsBeforeYield, 64) : collect)
     return { chunks: Array.from(chunks), turns: meter.turns() }
   }))
+
+/**
+ * The library's yields seen by a consumer that runs `perRow` on each row,
+ * and the times its fiber yielded on its own between two of them (its
+ * operation count started over): without setImmediate, each of those is a
+ * setTimeout that a hidden tab holds for about a second.
+ */
+const ownYields = async (stream: Stream.Stream<Row>, perRow: (r: Row) => Effect.Effect<unknown>) => {
+  const seen: Array<readonly [ops: number, yields: number]> = []
+  const out = await Effect.runPromise(Stream.runCollect(Stream.mapEffect(stream, (r) =>
+    Effect.andThen(
+      perRow(r),
+      Effect.withFiber((fiber) => Effect.sync(() => void seen.push([fiber.currentOpCount, yieldsTaken()])))
+    ).pipe(Effect.as(r)))))
+  let resets = 0
+  for (let k = 1; k < seen.length; k++) {
+    if (seen[k]![1] === seen[k - 1]![1] && seen[k]![0] < seen[k - 1]![0]) resets++
+  }
+  return { rows: Array.from(out), resets, yields: seen[seen.length - 1]![1] - seen[0]![1], seen }
+}
 
 describe("boundedRows", () => {
   it("cuts big chunks at the cell bound, keeps every row in order, and yields before each later piece", async () => {
@@ -37,7 +63,7 @@ describe("boundedRows", () => {
     const wide = [next(250)]
     const tail = [next(30), next(30), next(30), next(30)]
     const upstream = [small, big, wide, tail]
-    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(...upstream), 100, true))
+    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(...upstream), 100, true), true)
 
     // the same rows, same order, nothing lost or repeated at a cut
     expect(chunks.flat()).toEqual(upstream.flat())
@@ -100,7 +126,7 @@ describe("boundedRows", () => {
             cells = 0
           }
           cells += chunk.reduce((n, r) => n + cost(r), 0)
-        })))
+        })).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 64)))
       return { turns: meter.turns() }
     }))
     seen.push(cells)
@@ -127,7 +153,7 @@ describe("boundedRows", () => {
     const exact = [row(0, 25), row(1, 25), row(2, 25), row(3, 25)]
     const over = [row(4, 50), row(5, 50), row(6, 50)]
     // no probe (see the tests of the consumer's budget below), so the pieces are as big as the bound allows
-    const { chunks } = await chunksOf(boundedRows(Stream.fromArrays(exact, over), 100, true, Infinity))
+    const { chunks } = await chunksOf(boundedRows(Stream.fromArrays(exact, over), 100, true, Infinity), true)
     expect(chunks.map((chunk) => chunk.map((r) => r.index))).toEqual([[0, 1, 2, 3], [4, 5], [6]])
   })
 
@@ -155,14 +181,45 @@ describe("boundedRows", () => {
     expect(seen[seen.length - 1]![1] - seen[0]![1]).toBeGreaterThan(rows.length / CHUNK_CELLS)
   })
 
-  it("hands a consumer that drains the rows pieces as big as the bound, after a first probe", async () => {
-    const rows = Array.from({ length: 20_000 }, (_, k) => row(k, k % 2))
+  it("hands a consumer that drains the rows pieces up to the grown bound, after a first probe", async () => {
+    // 2 000 rows of 32 cells (64 000 cells) in one upstream chunk: draining costs a few operations per piece,
+    // whatever its size
+    const rows = Array.from({ length: 2_000 }, (_, k) => row(k, 32))
     const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true))
     expect(chunks.flat()).toEqual(rows)
-    // the probe, the rest of the first turn, then whole pieces of the bound: no more yields than without the probe
-    expect(chunks[0]!.length).toBe(PROBE_CELLS)
-    expect(chunks.slice(2, -1).every((chunk) => chunk.length === CHUNK_CELLS)).toBe(true)
-    expect(turns).toBe(Math.ceil(rows.length / CHUNK_CELLS) - 1)
+    const sizes = chunks.map((chunk) => chunk.reduce((n, r) => n + cost(r), 0))
+    // the probe first (one row: it holds at least one), then pieces as big as MAX_CELLS allows, never more
+    expect(sizes[0]).toBe(PROBE_CELLS)
+    expect(Math.max(...sizes)).toBe(MAX_CELLS)
+    // a piece reads fewer operations per cell than the probe (its own operations spread over more cells):
+    // that is not taken for a yield of the fiber's own, so after at most one more probe the pieces stay whole
+    // (and the last piece, the rest)
+    expect(sizes.slice(1, -1).filter((n) => n < MAX_CELLS).length).toBeLessThanOrEqual(3)
+    expect(turns).toBeLessThanOrEqual(Math.ceil((rows.length * 32) / MAX_CELLS) + 1)
+  })
+
+  it("counts each row as wide as the rows it measured the consumer on, so narrower rows don't overrun the budget", async () => {
+    // a consumer of a few operations per row, measured on rows of 16 cells, then 20 000 empty rows in the same
+    // upstream chunk: at its cost per cell on the wide rows, a piece of empty rows as big in cells would pass
+    // the fiber's budget several times
+    const rows = Array.from({ length: 24_000 }, (_, k) => row(k, k < 4_000 ? 16 : 0))
+    const { rows: out, resets, seen } = await ownYields(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), () => Effect.void)
+    expect(out).toEqual(rows)
+    expect(resets).toBe(0)
+    // and the wide rows still came in pieces of more than twice CHUNK_CELLS cells
+    expect(seen[3_999]![1] - seen[0]![1]).toBeLessThan((4_000 * 16) / CHUNK_CELLS / 2)
+  })
+
+  it("takes a probe that reads far more than a piece before as a sign of the fiber's own yield, not of a cheaper consumer", async () => {
+    // a consumer cheap on the first rows (about 3 operations per row of 16 cells), then 6 times as costly: the
+    // piece that holds the change passes the budget, and its count, started over, reads low
+    const rows = Array.from({ length: 8_000 }, (_, k) => row(k, 16))
+    const costly = Effect.andThen(Effect.andThen(Effect.void, Effect.void), Effect.andThen(Effect.void, Effect.void))
+    const perRow = (r: Row) => r.index < 2_000 ? Effect.void : Effect.andThen(costly, costly)
+    const { rows: out, resets } = await ownYields(boundedRows(Stream.fromArrays(rows), CHUNK_CELLS, true), perRow)
+    expect(out).toEqual(rows)
+    // the change costs the one piece that holds it; after the probe, pieces fit the new cost
+    expect(resets).toBeLessThanOrEqual(3)
   })
 
   it("hands bigger pieces once the consumer spends fewer operations per row", async () => {
@@ -224,8 +281,8 @@ describe("rows of the readers come in bounded chunks where there is no setImmedi
   // 20 000 lines of 6 fields: a 64 KiB slice completes about 2 000 rows (12 000 cells)
   const line = (i: number) => `${i},b${i},c,${i * 2},e,f\n`
   const bytes = new TextEncoder().encode(Array.from({ length: 20_000 }, (_, i) => line(i)).join(""))
-  const bounded = (chunks: ReadonlyArray<ReadonlyArray<Row>>) =>
-    chunks.every((chunk) => chunk.length === 1 || chunk.reduce((n, r) => n + cost(r), 0) <= CHUNK_CELLS)
+  const bounded = (chunks: ReadonlyArray<ReadonlyArray<Row>>, most: number) =>
+    chunks.every((chunk) => chunk.length === 1 || chunk.reduce((n, r) => n + cost(r), 0) <= most)
 
   /** The library loaded afresh in a runtime without setImmediate, as in a browser. */
   const withoutSetImmediate = async () => {
@@ -245,13 +302,32 @@ describe("rows of the readers come in bounded chunks where there is no setImmedi
   it("Csv.rows and Workbook.rows", async () => {
     const lib = await withoutSetImmediate()
     const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(effect)
-    const fromCsv = Array.from(await run(Stream.runCollect(Stream.chunks(lib.Csv.rows(bytes)))))
+    /** The chunks as a consumer with an Effect per cell gets them. */
+    const perCell = (rows: Stream.Stream<Row, unknown>) => {
+      const chunks: Array<ReadonlyArray<Row>> = []
+      return Effect.as(
+        Stream.runForEachArray(rows, (chunk) => {
+          chunks.push(chunk)
+          return Effect.forEach(chunk, (r) => Effect.forEach(r.cells, () => Effect.void, { discard: true }), { discard: true })
+        }),
+        chunks
+      )
+    }
     const workbook = await run(lib.Spreadsheet.read(bytes))
-    const fromWorkbook = Array.from(await run(Stream.runCollect(Stream.chunks(lib.Workbook.rows(workbook, 0)))))
-    for (const chunks of [fromCsv, fromWorkbook]) {
+    const drained = [
+      Array.from(await run(Stream.runCollect(Stream.chunks(lib.Csv.rows(bytes))))),
+      Array.from(await run(Stream.runCollect(Stream.chunks(lib.Workbook.rows(workbook, 0)))))
+    ]
+    const costly = [await run(perCell(lib.Csv.rows(bytes))), await run(perCell(lib.Workbook.rows(workbook, 0)))]
+    for (const chunks of [...drained, ...costly]) {
       expect(chunks.flat().map((r) => r.index)).toEqual(Array.from({ length: 20_000 }, (_, i) => i))
-      expect(bounded(chunks)).toBe(true)
-      // cut: far more chunks than the 64 KiB slices (about 6)
+      expect(bounded(chunks, MAX_CELLS)).toBe(true)
+    }
+    // drained: about one chunk per 64 KiB slice (about 6), as in Node, plus the first probe's
+    for (const chunks of drained) expect(chunks.length).toBeLessThan(20)
+    // an Effect per cell: cut to the budget, far more chunks than slices
+    for (const chunks of costly) {
+      expect(bounded(chunks, CHUNK_CELLS * 2)).toBe(true)
       expect(chunks.length).toBeGreaterThan(100)
     }
   })
