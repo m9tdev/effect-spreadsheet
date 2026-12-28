@@ -157,6 +157,14 @@ describe("boundedRows", () => {
     expect(chunks.map((chunk) => chunk.map((r) => r.index))).toEqual([[0, 1, 2, 3], [4, 5], [6]])
   })
 
+  it("hands a row of exactly the bound out without a yield before it", async () => {
+    // single-row upstream chunks that each fill the bound: a yield between two of them, none before the first
+    const upstream = Array.from({ length: 4 }, (_, k) => [row(k, 100)])
+    const { chunks, turns } = await chunksOf(boundedRows(Stream.fromArrays(...upstream), 100, true), true)
+    expect(chunks).toEqual(upstream)
+    expect(turns).toBe(3)
+  })
+
   it("cuts pieces so that a consumer running Effects per row stays within the fiber's budget between two yields", async () => {
     // one upstream chunk of 20 000 rows (empty or one cell): pieces of up to 1024 rows, more than a consumer
     // spending several operations per row can take before Effect's own yield (2048 operations)
