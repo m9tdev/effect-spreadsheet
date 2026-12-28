@@ -182,7 +182,7 @@ export const inflateRawWeb: InflateRaw = (compressed) => {
 export interface NodeZlib {
   readonly inflateRawSync: (
     data: Uint8Array,
-    options: { readonly maxOutputLength: number; readonly info: true }
+    options: { readonly maxOutputLength: number; readonly info: true; readonly chunkSize: number }
   ) => { readonly buffer: Uint8Array; readonly engine: { readonly bytesWritten: number } }
 }
 
@@ -242,7 +242,11 @@ const NODE_CHUNK_BYTES = 16 * 1024
  */
 const inflateWhole = (zlib: NodeZlib, compressed: Uint8Array, size: number): Uint8Array | undefined => {
   try {
-    const { buffer, engine } = zlib.inflateRawSync(compressed, { maxOutputLength: Math.max(1, size), info: true })
+    // an output buffer one byte longer than the entry, so zlib writes it
+    // in one go: no 16 KiB buffer per call for a small part, no join of
+    // chunks for a bigger one
+    const options = { maxOutputLength: Math.max(1, size), info: true, chunkSize: Math.max(64, size + 1) } as const
+    const { buffer, engine } = zlib.inflateRawSync(compressed, options)
     if (engine.bytesWritten !== compressed.length || buffer.length !== size) return undefined
     // a plain view, not Node's Buffer, so readers see one kind of array
     return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.length)
