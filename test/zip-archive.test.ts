@@ -153,6 +153,26 @@ describe("zip archive: reading entries", () => {
     expect(pulls).toBe(2)
     expect(cancelled).toBeGreaterThanOrEqual(1)
   })
+
+  it("takes the chunks of an inflater whose output is already there without waiting on a promise", async () => {
+    const data = pseudoRandom(40_000, 3)
+    const ready: InflateRaw = () => {
+      let at = 0
+      return {
+        next: () => Promise.reject(new Error("next called")),
+        nextNow: () => {
+          if (at >= data.length) return undefined
+          const chunk = data.subarray(at, at + 16 * 1024)
+          at += chunk.length
+          return chunk
+        },
+        cancel: () => {}
+      }
+    }
+    const zip = await buildZip([{ name: "a.bin", data, method: "deflate" }])
+    const exit = await readAllExit(openOk(zip, limits, ready), "a.bin")
+    expect(Exit.isSuccess(exit) && Buffer.from(exit.value).equals(data)).toBe(true)
+  })
 })
 
 describe("zip archive: bounded slices", () => {

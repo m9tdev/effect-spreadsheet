@@ -46,7 +46,7 @@ import { yieldNow } from "../yield.ts"
 import { WorkMeter } from "../meter.ts"
 import { CRC32_START, crc32Final, crc32Update } from "./crc32.ts"
 import { type Directory, normalizeName, readDirectory, type ZipEntry } from "./directory.ts"
-import { type InflateRaw, inflateRawWeb } from "./inflate.ts"
+import { type InflateRaw, inflateRawDefault } from "./inflate.ts"
 
 /** The archive-wide inflate budget for an archive of `archiveBytes` bytes. */
 export const inflateBudget = (archiveBytes: number, limits: Limits): number =>
@@ -203,7 +203,7 @@ const locate = (bytes: Uint8Array, directory: Directory): Result.Result<Readonly
 export const open = (
   bytes: Uint8Array,
   limits: Limits,
-  inflate: InflateRaw = inflateRawWeb
+  inflate: InflateRaw = inflateRawDefault
 ): Result.Result<Archive, MalformedFile | LimitExceeded> => {
   const read = readDirectory(bytes, limits)
   return Result.isFailure(read) ? Result.fail(read.failure) : openDirectory(bytes, read.success, limits, inflate)
@@ -214,7 +214,7 @@ export const openDirectory = (
   bytes: Uint8Array,
   directory: Directory,
   limits: Limits,
-  inflate: InflateRaw = inflateRawWeb
+  inflate: InflateRaw = inflateRawDefault
 ): Result.Result<Archive, MalformedFile> => {
   // Names are checked before the local headers.
   const keys: Array<string> = []
@@ -345,7 +345,7 @@ const archive = (
         const checkCrc = !checked.has(entry)
         let crc = CRC32_START
         let done = false
-        const inflater = kind === "deflate" ? inflate(data) : undefined
+        const inflater = kind === "deflate" ? inflate(data, entry.uncompressedSize) : undefined
         if (inflater !== undefined) yield* Scope.addFinalizer(scope, Effect.sync(() => inflater.cancel()))
         let storedAt = 0
         // the work meter counts every output byte, re-reads included
@@ -372,6 +372,8 @@ const archive = (
                 chunk = data.subarray(storedAt, Math.min(data.length, storedAt + SLICE_BYTES))
                 storedAt += chunk.length
               }
+            } else if (inflater.nextNow !== undefined) {
+              chunk = inflater.nextNow() // output already there: no promise to wait on
             } else {
               chunk = yield* Effect.tryPromise({
                 try: () => inflater.next(),

@@ -7,7 +7,13 @@ Read PLAN.md first. This is the project's rulebook.
 - TypeScript strict (incl. `exactOptionalPropertyTypes`), ESM, Node ≥24 for
   dev. The library has to run in Node, in workers, and in browsers: no
   `node:` imports and no native deps under `src/`. Use web-standard APIs
-  (`TextDecoder`, `DecompressionStream`, `Uint8Array`/`DataView`).
+  (`TextDecoder`, `DecompressionStream`, `Uint8Array`/`DataView`). One
+  exception: in Node, small zip entries are inflated by Node's own zlib,
+  reached through `process.getBuiltinModule` (not an import), because
+  Node's `DecompressionStream` costs about 25 µs per entry
+  (`src/internal/zip/inflate.ts`). Every other runtime, and every entry
+  that path can't vouch for, takes `DecompressionStream`, with the same
+  results.
 - `effect` and every `@effect/*` package used at runtime are
   `peerDependencies` (`^` plus the pinned version, e.g. `^4.1.2`), and also
   `devDependencies` pinned to the version we test against (`4.1.2`). Never in
