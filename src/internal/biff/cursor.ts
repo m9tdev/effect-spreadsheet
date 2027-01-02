@@ -28,25 +28,69 @@ import { CONTINUE } from "./records.ts"
 export const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true })
 
 /**
+ * A UTF-16 decoder in the platform's byte order, for 8-bit characters
+ * widened into a `Uint16Array` (whose bytes are in that order).
+ */
+const native = new TextDecoder(new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? "utf-16le" : "utf-16be", { ignoreBOM: true })
+
+/**
+ * The code units of the last run `compressed` widened, and room for more.
+ * Each run lies inside one record's data (callers pass a segment's bytes or
+ * fewer), whose length is a u16, and a string's count is a u16 too. It
+ * grows by doubling, to at most 65 535 units (128 KiB) for any run a
+ * record holds. `decode` copies the units into the new string before the
+ * call returns, so the next call can overwrite them.
+ */
+let widened = new Uint16Array(0)
+
+/**
+ * A windows-1252 decoder gives the character a widening gives for every
+ * byte but those from 0x80 to 0x9F, most of which it maps to characters
+ * above U+00FF (0x80 to U+20AC, the euro sign); the five it leaves unmapped
+ * (0x81, 0x8D, 0x8F, 0x90, 0x9D) it gives as U+0081 and so on, as a
+ * widening does. So its text is the widened text unless it holds a
+ * character above U+00FF, and then the run is widened instead. Decoding
+ * the bytes as they are skips the widening copy, which in some engines
+ * (JavaScriptCore) costs more than the decoding itself.
+ */
+const windows1252 = new TextDecoder("windows-1252")
+
+/** A character a windows-1252 decoder gives only for a byte from 0x80 to 0x9F. */
+const BEYOND_LATIN1 = /[^\u0000-\u00FF]/
+
+/**
  * "Compressed" (8-bit) characters are the low bytes of UTF-16 code units:
  * byte 0x80 is U+0080, not the windows-1252 euro sign (a TextDecoder with
  * "latin1" or "iso-8859-1" would be windows-1252, per the Encoding spec).
  *
- * The bytes go to `String.fromCharCode` as its arguments through `apply`
- * (a spread would walk them through the iterator protocol, several times
- * slower), at most `STEP` at a time to keep the argument list small.
+ * Runs shorter than `WIDEN` go to `String.fromCharCode` as its arguments
+ * through `apply` (a spread would walk them through the iterator protocol,
+ * several times slower). Longer ones go to a windows-1252 decoder (see
+ * `windows1252`), or, when its text shows a byte from 0x80 to 0x9F, are
+ * widened into code units with one `set` and decoded as UTF-16; both are
+ * several times faster per byte than `apply` on long runs but slower on
+ * short ones. Every code unit a byte gives is a character of its own (none
+ * is a surrogate), so all give the same text.
+ *
+ * The code units go in one array reused by every call (see `widened`), not
+ * a new one per run: an array per run is garbage the size of the text
+ * twice over, held outside the JavaScript heap until a collection frees it,
+ * which on a workbook of long strings raised peak memory by more than the
+ * text itself.
  */
 export const compressed = (bytes: Uint8Array): string => {
-  let out = ""
-  // progress: k increases by STEP per step up to bytes.length
-  for (let k = 0; k < bytes.length; k += STEP) {
-    out += String.fromCharCode.apply(null, bytes.subarray(k, Math.min(bytes.length, k + STEP)) as unknown as Array<number>)
-  }
-  return out
+  const n = bytes.length
+  if (n < WIDEN) return String.fromCharCode.apply(null, bytes as unknown as Array<number>)
+  const text = windows1252.decode(bytes)
+  if (!BEYOND_LATIN1.test(text)) return text
+  if (n > widened.length) widened = new Uint16Array(Math.max(n, Math.min(2 * widened.length, 0xFFFF)))
+  const units = widened.subarray(0, n)
+  units.set(bytes)
+  return native.decode(units)
 }
 
-/** Most bytes `compressed` passes to `String.fromCharCode` in one call. */
-export const STEP = 8192
+/** The shortest run of 8-bit characters `compressed` decodes, rather than passing to `String.fromCharCode`. */
+export const WIDEN = 256
 
 /**
  * The data of one logical record: a record's data, then the data of each
@@ -204,6 +248,22 @@ export class RecordCursor {
    * the text is "".
    */
   chars(count: number, highByte: boolean, decode = true): StringRead {
+    // the whole string inside the current segment, the usual case: one
+    // slice, as the loop below would read it in its one pass (nothing is
+    // held across a boundary, so a lone surrogate at the end is the
+    // decoder's U+FFFD there too). A read that ends a segment leaves the
+    // cursor at its end, not at the next one's start: characters that start
+    // after a boundary, behind its option byte, don't fit here.
+    const from = this.at
+    const size = count * (highByte ? 2 : 1)
+    if (from + size <= this.segmentEnd) {
+      const slice = this.bytes.subarray(from, from + size)
+      const text = decode ? (highByte ? utf16.decode(slice) : compressed(slice)) : ""
+      this.at += size
+      this.known -= size
+      this.read += size
+      return ok(text, this.read)
+    }
     let wide = highByte
     let left = count
     const parts: Array<string> = []
