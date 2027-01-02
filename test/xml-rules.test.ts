@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { MAX_STEPS, parsePath, rulesHandler, type XmlRule, type XmlRules } from "../src/internal/xml/rules.ts"
+import { clearCompiled, compiledCount, MAX_COMPILED, MAX_STEPS, parsePath, rulesHandler, type XmlRule, type XmlRules } from "../src/internal/xml/rules.ts"
 import { XmlTokenizer } from "../src/internal/xml/tokenizer.ts"
 import { LimitExceeded, MalformedFile, type SpreadsheetError } from "../src/SpreadsheetError.ts"
 import * as SpreadsheetLimits from "../src/SpreadsheetLimits.ts"
@@ -413,5 +413,111 @@ describe("xml path rules: mc:AlternateContent", () => {
       rule: (_, log) => ({ open: (attributes) => void log.push(attributes[0]![1]) })
     })
     expect(log).toEqual(["2"])
+  })
+})
+
+describe("xml path rules: tables shared between handlers", () => {
+  /** A handler for `rules`' `on` paths that logs each open (with `tag`), and the tokenizer that feeds it. */
+  const logging = (tag: string, paths: ReadonlyArray<string>, log: Array<string>, extra: Partial<XmlRules> = {}) => {
+    const on: Record<string, XmlRule> = {}
+    for (const path of paths) on[path] = { open: () => void log.push(`${tag} ${path}`) }
+    return new XmlTokenizer(rulesHandler({ ...extra, on, malformed }), SpreadsheetLimits.defaults)
+  }
+  const doc = "<r><a><b/></a><b/><c><a/></c></r>"
+
+  it("rule sets read one after the other each match only their own paths, also when they have as many paths and steps", () => {
+    const log: Array<string> = []
+    // the same number of paths and steps, the same first step: only the names differ
+    for (const [tag, paths] of [["one", ["//a", "//a/b"]], ["two", ["//c", "//c/a"]], ["one", ["//a", "//a/b"]]] as const) {
+      const tokenizer = logging(tag, paths, log)
+      expect(tokenizer.feed(doc) ?? tokenizer.end()).toBeUndefined()
+    }
+    expect(log).toEqual(["one //a", "one //a/b", "one //a", "two //c", "two //c/a", "one //a", "one //a/b", "one //a"])
+  })
+
+  it("the same paths in another order are other rules: each path keeps its own rule", () => {
+    const log: Array<string> = []
+    for (const [tag, paths] of [["ab", ["//a", "//b"]], ["ba", ["//b", "//a"]]] as const) {
+      const on: Record<string, XmlRule> = {}
+      for (const path of paths) on[path] = { open: () => void log.push(`${tag}: ${path}`) }
+      const tokenizer = new XmlTokenizer(rulesHandler({ on, malformed }), SpreadsheetLimits.defaults)
+      expect(tokenizer.feed("<r><a/><b/></r>") ?? tokenizer.end()).toBeUndefined()
+    }
+    expect(log).toEqual(["ab: //a", "ab: //b", "ba: //a", "ba: //b"])
+  })
+
+  it("the same paths in other groups keep their own meaning: skipped in one rule set, read in the other", () => {
+    const log: Array<string> = []
+    // both lists are ["//a", "//b"]: as a skip and an `on` path, then as two `on` paths
+    const skipping = logging("skip", ["//b"], log, { skip: ["//a"] })
+    expect(skipping.feed(doc) ?? skipping.end()).toBeUndefined()
+    const reading = logging("read", ["//a", "//b"], log)
+    expect(reading.feed(doc) ?? reading.end()).toBeUndefined()
+    // the <b> inside the skipped <a> isn't matched by the first set
+    expect(log).toEqual(["skip //b", "read //a", "read //b", "read //b", "read //a"])
+  })
+
+  it("two parts read at once with the same rules keep their own place in the document", () => {
+    const log: Array<string> = []
+    const first = logging("first", ["//a", "//a/b", "//c"], log)
+    const second = logging("second", ["//a", "//a/b", "//c"], log)
+    // piece by piece, in turns: one is deep in an <a> while the other is in a <c>
+    const one = ["<r><a>", "<b/>", "</a><c>", "</c></r>"]
+    const two = ["<r><c>", "<a><b/>", "</a></c><a>", "<b/></a></r>"]
+    // progress: k up to the pieces
+    for (let k = 0; k < one.length; k++) {
+      expect(first.feed(one[k]!)).toBeUndefined()
+      expect(second.feed(two[k]!)).toBeUndefined()
+    }
+    expect(first.end()).toBeUndefined()
+    expect(second.end()).toBeUndefined()
+    expect(log.filter((line) => line.startsWith("first"))).toEqual(["first //a", "first //a/b", "first //c"])
+    // in the second, the <b> is in an <a> inside the <c>: //a/b matches there too
+    expect(log.filter((line) => line.startsWith("second"))).toEqual(["second //c", "second //a", "second //a/b", "second //a", "second //a/b"])
+  })
+
+  it("two parts read at once keep their own memo of the last element at each depth", () => {
+    const log: Array<string> = []
+    const first = logging("first", ["//a/b"], log)
+    const second = logging("second", ["//a/b"], log)
+    // the first sees a <b> in a <c> (no match), the second then enters an <x>
+    // in an <a> at the same depth, and the first a <b> in an <a> (a match):
+    // a memo the two shared would give the first its answer for the <c>
+    expect(first.feed("<r><c><b/>")).toBeUndefined()
+    expect(second.feed("<r><a><x/>")).toBeUndefined()
+    expect(first.feed("</c><a><b/></a></r>")).toBeUndefined()
+    expect(second.feed("</a></r>")).toBeUndefined()
+    expect(first.end() ?? second.end()).toBeUndefined()
+    expect(log).toEqual(["first //a/b"])
+  })
+
+  it("building the same rules again reuses their tables", () => {
+    const before = compiledCount()
+    logging("x", ["//reused-a", "//reused-a/b"], [])
+    const after = compiledCount()
+    logging("x", ["//reused-a", "//reused-a/b"], [])
+    logging("y", ["//reused-a", "//reused-a/b"], [])
+    // one new list kept (unless the cache was full), and the same list again adds none
+    expect(after - before).toBeLessThanOrEqual(1)
+    expect(compiledCount()).toBe(after)
+    if (before < MAX_COMPILED) expect(after).toBe(before + 1)
+  })
+
+  it(`many distinct rule sets keep at most ${MAX_COMPILED} tables, and those past the cap still match their own paths`, () => {
+    try {
+      clearCompiled()
+      // progress: k up to 4 x the cap
+      for (let k = 0; k < 4 * MAX_COMPILED; k++) {
+        const log: Array<string> = []
+        const tokenizer = logging(`set${k}`, [`//e${k}`, `//e${k}/f`], log)
+        expect(tokenizer.feed(`<r><e${k}><f/></e${k}><e${k + 1}><f/></e${k + 1}></r>`) ?? tokenizer.end()).toBeUndefined()
+        expect(log).toEqual([`set${k} //e${k}`, `set${k} //e${k}/f`])
+        expect(compiledCount()).toBeLessThanOrEqual(MAX_COMPILED)
+      }
+      expect(compiledCount()).toBe(MAX_COMPILED)
+    } finally {
+      // the other tests and readers in this worker start from an empty cache again
+      clearCompiled()
+    }
   })
 })
