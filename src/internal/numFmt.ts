@@ -178,6 +178,22 @@ export const numberCell = (
   date1904: boolean,
   meta?: Cell.Meta
 ): Cell.Cell => {
+  // no metadata (every binary cell): the cell is built in one literal, with
+  // the keys in the constructors' order, without a metadata object per cell
+  if (meta === undefined) {
+    const code = format?.code
+    if (format?.date === true) {
+      const date = serialToDate(value, date1904)
+      if (date !== undefined) {
+        return code === undefined ? { _tag: "Date", column, value: date } : { _tag: "Date", column, value: date, numFmt: code }
+      }
+    }
+    if (!Number.isFinite(value)) {
+      return code === undefined ? { _tag: "Error", column, value: "#NUM!" } : { _tag: "Error", column, value: "#NUM!", numFmt: code }
+    }
+    const number = value === 0 ? 0 : value
+    return code === undefined ? { _tag: "Number", column, value: number } : { _tag: "Number", column, value: number, numFmt: code }
+  }
   const withFormat = withNumFmt(meta, format)
   if (format?.date === true) {
     const date = serialToDate(value, date1904)

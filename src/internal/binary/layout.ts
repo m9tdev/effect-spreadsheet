@@ -6,8 +6,9 @@
  *
  * `FixedReader.fixed` allocates nothing: a reader is made once per part
  * read and pointed at each record in turn, and its fields are read from
- * the record's bytes directly (a float through an 8-byte scratch buffer),
- * not through a `DataView` made per record.
+ * the record's bytes directly (a float through a `DataView` of the whole
+ * underlying buffer, made again only when the buffer changes), not through
+ * a `DataView` made per record.
  *
  * @internal
  */
@@ -28,13 +29,12 @@ export interface Fixed {
 
 const EMPTY = new Uint8Array(0)
 
-/** The scratch bytes a float is assembled in: one shared buffer, read as soon as it is written. */
-const SCRATCH = new Uint8Array(8)
-const SCRATCH_VIEW = new DataView(SCRATCH.buffer)
-
 /** One reader for a part's records, pointed at each record by `fixed`. */
 export class FixedReader implements Fixed {
   data: Uint8Array = EMPTY
+  /** A view of the whole buffer `data` lies in (`viewOf`), for floats. */
+  private view: DataView = new DataView(EMPTY.buffer)
+  private viewOf: ArrayBufferLike = EMPTY.buffer
 
   /**
    * `data` with its fixed fields, if it holds at least `min` bytes (the
@@ -68,9 +68,13 @@ export class FixedReader implements Fixed {
 
   f64(at: number): number {
     const d = this.data
-    // progress: k up to 8
-    for (let k = 0; k < 8; k++) SCRATCH[k] = d[at + k]!
-    return SCRATCH_VIEW.getFloat64(0, true)
+    // records are mostly views into one part's bytes: the view is made
+    // again only when a record lies in another buffer
+    if (d.buffer !== this.viewOf) {
+      this.viewOf = d.buffer
+      this.view = new DataView(d.buffer)
+    }
+    return this.view.getFloat64(d.byteOffset + at, true)
   }
 }
 
