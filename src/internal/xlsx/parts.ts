@@ -9,13 +9,16 @@
 import { Effect } from "effect"
 import { LimitExceeded, type SpreadsheetError } from "../../SpreadsheetError.ts"
 import type { Limits } from "../../SpreadsheetLimits.ts"
+import { drained, type PushDecoder } from "../decode.ts"
 import { WorkMeter } from "../meter.ts"
 import { addFormat, cellStyles, type CellStyles, type NumberFormat } from "../numFmt.ts"
-import { parsePart } from "../opc.ts"
+import { parsePart, readers } from "../opc.ts"
+import { ownedCopies, worthCopying } from "../owned.ts"
 import { malformedIn, type SheetEntry, sheetVisibility } from "../package.ts"
 import { uniqueSheetNames } from "../sheetNames.ts"
 import type { DefinedNameEntry } from "../workbook.ts"
 import * as Attr from "../xml/attributes.ts"
+import { xmlDecoder } from "../xml/parse.ts"
 import { rulesHandler, type XmlRule } from "../xml/rules.ts"
 import type { XmlHandler } from "../xml/tokenizer.ts"
 import type { Archive, LocatedEntry } from "../zip/archive.ts"
@@ -201,7 +204,26 @@ export const readSharedStrings = (
       ...item.rules("//si")
     }
   })
-  return Effect.as(parsePart(archive, entry, handler, limits), strings)
+  // After each piece, the strings it completed are copied when they cover
+  // less than half of it (see owned.ts), so the table doesn't keep the
+  // part's decoded text alive. One batch is at most a piece's text plus one
+  // string carried over from earlier pieces (maxStringLength).
+  let owned = 0
+  const own = <S extends { readonly error?: SpreadsheetError }>(step: S, piece: number): S => {
+    const batch = strings.slice(owned)
+    if (worthCopying(batch, piece)) {
+      const copies = ownedCopies(batch)
+      // progress: k up to copies.length
+      for (let k = 0; k < copies.length; k++) strings[owned + k] = copies[k]!
+    }
+    owned = strings.length
+    return step
+  }
+  return drained(archive.read(entry, readers.open), (meter): PushDecoder<never> => {
+    const xml = xmlDecoder(handler, limits, entry.name, meter)
+    // the strings the end completes come from the last piece, its length unknown here: always copied
+    return { feed: (piece) => own(xml.feed(piece), piece.length), end: () => own(xml.end(), Infinity) }
+  }).pipe(Effect.as(strings))
 }
 
 /**
