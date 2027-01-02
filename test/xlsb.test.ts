@@ -738,6 +738,8 @@ describe("xlsb limits and malformed input", () => {
   it("broken records are MalformedFile at their offset", async () => {
     expect(await errorOf(one([B.rk(0, 1)]))).toMatchObject({ _tag: "MalformedFile", format: "xlsb", part: "xl/worksheets/sheet1.bin", reason: "cell record 0x2 outside a row" })
     expect(await errorOf(one([B.record(0, [1, 0, 0, 0])]))).toMatchObject({ _tag: "MalformedFile", reason: "truncated row header" })
+    // one byte short of the 12 a row header needs, with more records after it: its flags are never read from the next one
+    expect(await errorOf(one([B.record(0, new Array(11).fill(0)), B.rowHdr(1)]))).toMatchObject({ _tag: "MalformedFile", reason: "truncated row header" })
     expect(await errorOf(one([B.rowHdr(0), B.record(5, [0, 0, 0, 0, 0, 0, 0, 0, 1, 2])]))).toMatchObject({ _tag: "MalformedFile", reason: "truncated cell record 0x5" })
     expect(await errorOf(one([B.rowHdr(0), B.isst(0, 2)], { strings: ["a"] }))).toMatchObject({ _tag: "MalformedFile", reason: "shared string 2 doesn't exist" })
     expect(await errorOf(one([B.rowHdr(0), B.isst(0, 0)]))).toMatchObject({ _tag: "MalformedFile", reason: "shared string 0 doesn't exist" })

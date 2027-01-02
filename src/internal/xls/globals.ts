@@ -335,7 +335,8 @@ class GlobalsWalk {
       const record = reader.next()
       if (record === undefined) return malformed("the workbook globals have no EOF")
       if (record instanceof MalformedFile) return record
-      let cost = UNIT + 4 + record.data.length
+      // the record's length, without making a view of it
+      let cost = UNIT + 4 + (record.end - record.start)
       let continued: ContinuedKind | undefined
       switch (record.type) {
         case EOF:
@@ -394,17 +395,19 @@ class GlobalsWalk {
    */
   private record(record: BiffRecord): number | SpreadsheetError {
     const { limits, biff8 } = this
-    const { data } = record
+    // fixed fields are read in place: most globals records (XF above all)
+    // are read for a field or two, and a view per record was a real part of
+    // the open's time and garbage on small files
     switch (record.type) {
       case CODEPAGE: {
         // a cut CODEPAGE is ignored
-        const f = this.fields.fixed(data, U16_RECORD_MIN)
+        const f = this.fields.fixedIn(record, U16_RECORD_MIN)
         if (f !== undefined) this.text = { ...this.text, decoder: textDecoder(codepageLabel(f.u16(0))) }
         return 0
       }
       case DATEMODE: {
         // a cut DATEMODE means the 1900 system
-        const f = this.fields.fixed(data, U16_RECORD_MIN)
+        const f = this.fields.fixedIn(record, U16_RECORD_MIN)
         this.date1904 = f !== undefined && f.u16(0) === 1
         return 0
       }
@@ -412,6 +415,7 @@ class GlobalsWalk {
         return this.boundSheet(record) ?? 0
       case FORMAT: {
         // a cut FORMAT is ignored; a code over the limit is not
+        const data = record.data
         const f = this.fields.fixed(data, FORMAT_MIN)
         if (f === undefined) return 0
         const id = f.u16(0)
@@ -425,7 +429,7 @@ class GlobalsWalk {
       }
       case XF: {
         // a cut XF still takes its index, with the General format
-        const f = this.fields.fixed(data, XF_MIN)
+        const f = this.fields.fixedIn(record, XF_MIN)
         this.xfFormats.push(f === undefined ? 0 : f.u16(2))
         return 0
       }

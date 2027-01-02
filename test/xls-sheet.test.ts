@@ -541,6 +541,22 @@ describe("xls sheet: emitting rows", () => {
     expect(await errorOf(one([X.formula(0, 0, 0, { kind: 0 }), X.number(1, 0, 0, 1)]), { maxCellsPerSheet: 1 })).toMatchObject({ limit: "maxCellsPerSheet", actual: 2 })
   })
 
+  it("formulas of one row whose STRINGs come right after them, then one whose STRING comes after its SHRFMLA, each take their own", async () => {
+    expect(await cellsOf([
+      X.formula(0, 0, 0, { kind: 0 }),
+      X.string("a"),
+      X.formula(0, 1, 0, { kind: 0 }),
+      X.string("b"),
+      X.formula(0, 2, 0, { kind: 0 }),
+      companion(SHRFMLA),
+      X.string("c")
+    ])).toEqual([
+      [0, 0, "Text", "a"],
+      [0, 1, "Text", "b"],
+      [0, 2, "Text", "c"]
+    ])
+  })
+
   it("a FORMULA out of place takes its STRING, right after it or after a SHRFMLA, ARRAY, TABLE or CONTINUE", async () => {
     for (const between of [[], [companion(SHRFMLA)], [companion(TABLE), X.record(CONTINUE, [0, 0])], [X.record(CONTINUE, [1])]]) {
       expect(await cellsOf([X.number(0, 0, 0, 1), X.number(1, 0, 0, 2), X.formula(0, 1, 0, { kind: 0 }), ...between, X.string("late"), X.number(2, 0, 0, 3)]), String(between.length)).toEqual([
@@ -567,6 +583,15 @@ describe("xls sheet: emitting rows", () => {
   it("repeated ROW records give one row each, hidden if any of them hides it", async () => {
     const flood = Array.from({ length: 10_000 }, (_, k) => X.row(k % 2, k === 7))
     expect(values((await readOk(one(flood))).sheets[0]!)).toEqual([[0, false, []], [1, true, []]])
+  })
+
+  it("a ROW cut to 12 bytes fails, and its hidden flag is not read from the record after it", async () => {
+    // 0x0225's low type byte has the hidden bit (0x20) set: it sits right where a whole ROW's flags byte would be
+    const cutRow = X.record(0x0208, Array.from(X.row(0, true).subarray(4, 16)))
+    const wb = await Effect.runPromise(Xls.read(X.xls(one([X.number(0, 0, 0, 1), cutRow, X.record(0x0225, [0, 0, 0, 0])]))))
+    const seen: Array<[number, boolean]> = []
+    const exit = await Effect.runPromise(Effect.exit(Stream.runForEach(Workbook.rows(wb, 0), (row) => Effect.sync(() => void seen.push([row.index, row.hidden])))))
+    expect([seen, failureOf(exit)]).toEqual([[[0, false]], expect.objectContaining({ reason: "truncated record 0x208" })])
   })
 
   it("a row waiting for its formula's STRING doesn't stop the reader: the read ends at once (pending STRING isn't behind)", async () => {
