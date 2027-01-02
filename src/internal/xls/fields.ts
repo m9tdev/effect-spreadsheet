@@ -4,7 +4,7 @@
  *
  * @internal
  */
-import { compressed, utf16 } from "../biff/cursor.ts"
+import { compressed, decodeWide } from "../biff/cursor.ts"
 import { ok, type StringFailure, type StringRead, tooLongString, TRUNCATED } from "../binary/layout.ts"
 
 /**
@@ -64,7 +64,7 @@ const u16At = (data: Uint8Array, at: number): number => data[at]! | (data[at + 1
 const u32At = (data: Uint8Array, at: number): number => (u16At(data, at) | (u16At(data, at + 2) << 16)) >>> 0
 
 /** The characters of a BIFF8 string, 16-bit when `wide`, else 8-bit (UTF-16 low bytes). */
-const chars8 = (bytes: Uint8Array, wide: boolean): string => (wide ? utf16.decode(bytes) : compressed(bytes))
+const chars8 = (bytes: Uint8Array, wide: boolean): string => (wide ? decodeWide(bytes) : compressed(bytes))
 
 /** Where the string `measure` checked lies: its characters (`chars` to `charsEnd`, 16-bit when `wide`) and its end. */
 interface Extent {
