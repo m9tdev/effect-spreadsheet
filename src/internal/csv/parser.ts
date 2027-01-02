@@ -41,7 +41,17 @@ export interface ParserOptions {
  * or after an error, which every later call returns).
  */
 type Phase =
-  | { readonly _tag: "Sniffing"; readonly pending: string }
+  | {
+    readonly _tag: "Sniffing"
+    /**
+     * The first non-empty piece (or ""), then the later ones, if any: kept
+     * apart (see `lexFields`), with their length in all. Most inputs need
+     * no second piece, and so no array.
+     */
+    readonly first: string
+    readonly more: Array<string> | undefined
+    readonly length: number
+  }
   | { readonly _tag: "Parsing"; readonly tokenizer: Tokenizer }
   | { readonly _tag: "Done" }
   | { readonly _tag: "Failed"; readonly error: SpreadsheetError }
@@ -53,7 +63,7 @@ export class CsvParser {
   constructor(options: ParserOptions) {
     this.options = options
     this.phase = options.delimiter === undefined
-      ? { _tag: "Sniffing", pending: "" }
+      ? { _tag: "Sniffing", first: "", more: undefined, length: 0 }
       : { _tag: "Parsing", tokenizer: new Tokenizer(options, options.delimiter, 0) }
   }
 
@@ -77,19 +87,31 @@ export class CsvParser {
       case "Done":
         return Result.succeed([])
       case "Sniffing": {
-        const pending = phase.pending + text
+        let first = phase.first
+        let more = phase.more
+        // bounded: only non-empty pieces are kept, until they pass SNIFF_CHARS
+        if (text.length > 0) {
+          if (first.length === 0) first = text
+          else if (more === undefined) more = [text]
+          else more.push(text)
+        }
+        const length = phase.length + text.length
         // collect one character past the sample, so that a sample that is
         // the whole text is known to be whole even before the final piece
-        if (pending.length <= SNIFF_CHARS && !final) {
-          this.phase = { _tag: "Sniffing", pending }
+        if (length <= SNIFF_CHARS && !final) {
+          this.phase = { _tag: "Sniffing", first, more, length }
           return Result.succeed([])
         }
-        const tokenizer = this.sniff(pending, final && pending.length <= SNIFF_CHARS)
+        // one flat string: `join` copies the pieces, as `+` would on the
+        // first character read, but makes a plain string (see `lexFields`)
+        const pending = more === undefined ? first : [first, ...more].join("")
+        const tokenizer = this.sniff(pending, final && length <= SNIFF_CHARS)
         this.phase = { _tag: "Parsing", tokenizer }
         return this.step(tokenizer, tokenizer.parse(pending, tokenizer.start), final)
       }
       case "Parsing":
-        return this.step(phase.tokenizer, phase.tokenizer.parse(text, 0), final)
+        // an empty piece (the end of input, usually) has nothing to lex
+        return this.step(phase.tokenizer, text.length === 0 ? undefined : phase.tokenizer.parse(text, 0), final)
       default:
         return absurd(phase)
     }
@@ -126,9 +148,17 @@ export class CsvParser {
     if (sep !== null && char !== undefined && isDelimiter(char)) {
       return new Tokenizer(this.options, char.charCodeAt(0), sep[0].length)
     }
-    return new Tokenizer(this.options, guessDelimiter(text.slice(0, SNIFF_CHARS), complete), 0)
+    return new Tokenizer(this.options, guessDelimiter(flatPrefix(text, SNIFF_CHARS), complete), 0)
   }
 }
+
+/**
+ * The first `length` characters of `text`, as a flat string (see
+ * `lexFields`): `slice` alone would give a cut string, and a `join` of two
+ * parts copies them into a flat one.
+ */
+const flatPrefix = (text: string, length: number): string =>
+  text.length <= length ? text : [text.slice(0, length - 1), text.slice(length - 1, length)].join("")
 
 /**
  * Splits text into rows once the delimiter is known: a `FieldSink` that
@@ -147,6 +177,13 @@ class Tokenizer implements FieldSink, LexState {
   skipLF = false
   recordStarted = false
   private field = ""
+  /**
+   * `field.length`, kept as a number: `field` and the values made from it
+   * are strings of many internal kinds (cut, joined, one- or two-byte), and
+   * a `.length` read that has seen them all is slow for the rest of the
+   * process.
+   */
+  private fieldLength = 0
   private column = 0
   private cells: Array<Cell.Cell> = []
   private rowIndex = 0
@@ -181,20 +218,24 @@ class Tokenizer implements FieldSink, LexState {
 
   text(s: string, from: number, to: number): boolean {
     this.field += s.slice(from, to)
+    const length = this.fieldLength + to - from
+    this.fieldLength = length
     const max = this.options.limits.maxStringLength
-    return this.field.length > max
-      ? this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: this.field.length }))
+    return length > max
+      ? this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: length }))
       : true
   }
 
   endField(s: string, from: number, to: number): boolean {
     // the field's text so far, then its last part (most fields are only that)
     let value = this.field
+    let length = this.fieldLength
     if (to > from) {
-      value = value.length === 0 ? s.slice(from, to) : value + s.slice(from, to)
+      value = length === 0 ? s.slice(from, to) : value + s.slice(from, to)
+      length += to - from
       const max = this.options.limits.maxStringLength
-      if (value.length > max) {
-        return this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: value.length }))
+      if (length > max) {
+        return this.fail(new LimitExceeded({ limit: "maxStringLength", max, actual: length }))
       }
     }
     const column = this.column
@@ -204,8 +245,9 @@ class Tokenizer implements FieldSink, LexState {
     }
     this.column = column + 1
     this.field = ""
+    this.fieldLength = 0
     // An empty field emits no cell; every emitted cell counts.
-    if (value.length === 0) return true
+    if (length === 0) return true
     const maxCells = this.options.limits.maxCellsPerSheet
     if (++this.cellCount > maxCells) {
       return this.fail(new LimitExceeded({ limit: "maxCellsPerSheet", max: maxCells, actual: this.cellCount }))

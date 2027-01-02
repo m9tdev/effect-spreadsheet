@@ -116,6 +116,13 @@ export interface FieldSink {
  * Lexes `s` from `from`, reporting to `sink` and keeping its place in
  * `state` for the next piece. Stops at the end of `s`, or as soon as the
  * sink returns false.
+ *
+ * Callers hand in flat strings: whole decoded pieces, or strings joined
+ * with `Array.prototype.join`, never cut with `slice` or joined with `+`.
+ * Every `s.charCodeAt` here remembers the kinds of string it has seen (one-
+ * or two-byte, flat, cut, joined, interned). In a process that reads many
+ * inputs, more than four kinds make it generic, and the hot loop then stays
+ * several times slower for the rest of the process.
  */
 export const lexFields = (s: string, from: number, state: LexState, ends: FieldEnds, sink: FieldSink): void => {
   const n = s.length
