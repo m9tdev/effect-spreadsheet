@@ -59,6 +59,40 @@ describe("crc32", () => {
       expect(crc32Final(crc32Update(crc32Update(CRC32_START, data.subarray(0, cut)), data.subarray(cut)))).toBe(testCrc32(data))
     }
   })
+
+  it("gives known CRCs around the 16-byte block size", () => {
+    // values from Node's zlib.crc32 on the same bytes
+    const data = pseudoRandom(1_000_003)
+    const known: ReadonlyArray<readonly [number, number]> = [
+      [0, 0x00000000], [1, 0xD3D99E8B], [15, 0x8D40CEB9], [16, 0x0F82D38A], [17, 0xF4D45DF2],
+      [31, 0xF726DFC6], [33, 0x69F95F51], [1_000_003, 0xD9E636B5]
+    ]
+    for (const [n, crc] of known) expect(crc32(data.subarray(0, n)), `n=${n}`).toBe(crc)
+  })
+
+  it("gives the same CRC when the input is split at any offset modulo 16 or starts unaligned", () => {
+    const data = pseudoRandom(4096 + 37, 7)
+    const whole = testCrc32(data)
+    // one cut at each offset 0..47, so both pieces take every length mod 16
+    for (let cut = 0; cut < 48; cut++) {
+      expect(crc32Final(crc32Update(crc32Update(CRC32_START, data.subarray(0, cut)), data.subarray(cut))), `cut=${cut}`)
+        .toBe(whole)
+    }
+    // many small pieces of every size 1..17
+    for (let size = 1; size <= 17; size++) {
+      let c = CRC32_START
+      // progress: at increases by size up to data.length
+      for (let at = 0; at < data.length; at += size) c = crc32Update(c, data.subarray(at, at + size))
+      expect(crc32Final(c), `size=${size}`).toBe(whole)
+    }
+    // subarrays that start at every byte offset of a buffer, with every length mod 16
+    for (let start = 0; start < 16; start++) {
+      for (let len = 0; len < 64; len++) {
+        const piece = data.subarray(start, start + len + 16)
+        expect(crc32(piece), `start=${start} len=${piece.length}`).toBe(testCrc32(piece))
+      }
+    }
+  })
 })
 
 describe("zip archive: reading entries", () => {
